@@ -280,7 +280,7 @@ pub fn update_hash(descriptor: &mut Descriptor, image: &[u8]) -> Result<()> {
         ..
     } = descriptor
     else {
-        return Err(Error::NoHashDescriptor);
+        panic!("update_hash takes a hash descriptor");
     };
     *image_size = image.len() as u64;
     *digest = hash(hash_algorithm, salt, image)?;

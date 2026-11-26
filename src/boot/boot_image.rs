@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
-use super::{check_page_size, decode_os_version, encode_os_version, gki, size32};
+use super::{decode_os_version, encode_os_version, gki};
 use crate::{
     Error, Result,
     avb::Signer,
@@ -77,7 +77,6 @@ impl BootImage {
         let header = slice(data, 0, header_size, "boot header")?;
         let modern = version >= 3;
         let page_size = if modern { 4096 } else { le32(header, 36) };
-        check_page_size(page_size.into())?;
         let page = u64::from(page_size);
         let raw_os_version = le32(header, if modern { 16 } else { 44 });
         let (os_version, os_patch_level) = decode_os_version(raw_os_version);
@@ -156,15 +155,11 @@ impl BootImage {
     pub fn build(&self, signer: &Signer) -> Result<Vec<u8>> {
         let header = &self.header;
         let version = header.header_version;
-        if version > 4 {
-            return Err(Error::unsupported("boot header version", version));
-        }
         let page = if version >= 3 {
             4096
         } else {
             header.page_size as usize
         };
-        check_page_size(page as u64)?;
         let os_version = encode_os_version(&header.os_version, &header.os_patch_level)?;
         let (kernel, ramdisk) = (&self.kernel, &self.ramdisk);
 
@@ -174,15 +169,15 @@ impl BootImage {
             h[at..at + 4].copy_from_slice(&value.to_le_bytes())
         };
         h[..8].copy_from_slice(BOOT_MAGIC);
-        put(h, 8, size32(kernel, "kernel")?);
+        put(h, 8, kernel.len() as u32);
         put(h, 40, version);
         if version >= 3 {
-            put(h, 12, size32(ramdisk, "ramdisk")?);
+            put(h, 12, ramdisk.len() as u32);
             put(h, 16, os_version);
             put(h, 20, if version == 4 { 1584 } else { 1580 });
             put_cstr(&mut h[44..44 + 1536], &header.cmdline, "cmdline")?;
             if version == 4 {
-                put(h, 1580, size32(&self.signature, "boot signature")?);
+                put(h, 1580, self.signature.len() as u32);
             }
             for part in [kernel, ramdisk, &self.signature] {
                 push_padded(&mut out, part, page);
@@ -196,9 +191,9 @@ impl BootImage {
         let addresses = header.addresses.clone().unwrap_or_default();
         let (second, recovery_dtbo, dtb) = (&self.second, &self.recovery_dtbo, &self.dtb);
         put(h, 12, addresses.kernel);
-        put(h, 16, size32(ramdisk, "ramdisk")?);
+        put(h, 16, ramdisk.len() as u32);
         put(h, 20, addresses.ramdisk);
-        put(h, 24, size32(second, "second")?);
+        put(h, 24, second.len() as u32);
         put(h, 28, addresses.second);
         put(h, 32, addresses.tags);
         put(h, 36, page as u32);
@@ -226,7 +221,7 @@ impl BootImage {
                     .iter()
                     .map(|c| align(c.len() as u64, page as u64) as usize)
                     .sum::<usize>();
-            put(h, 1632, size32(recovery_dtbo, "recovery_dtbo")?);
+            put(h, 1632, recovery_dtbo.len() as u32);
             let offset = if recovery_dtbo.is_empty() {
                 0
             } else {
@@ -237,7 +232,7 @@ impl BootImage {
             parts.push(recovery_dtbo);
         }
         if version >= 2 {
-            put(h, 1648, size32(dtb, "dtb")?);
+            put(h, 1648, dtb.len() as u32);
             h[1652..1660].copy_from_slice(&addresses.dtb.to_le_bytes());
             parts.push(dtb);
         }

@@ -53,9 +53,6 @@ impl Dtbo {
         let (entry_size, count, entries_offset) =
             (be32(header, 12), be32(header, 16), be32(header, 20));
         let (page_size, version) = (be32(header, 24), be32(header, 28));
-        if entry_size < DTBO_ENTRY_SIZE {
-            return Err(Error::invalid("DTBO entry size", entry_size));
-        }
         let mut entries = Vec::new();
         for index in 0..count {
             let offset = entries_offset as u64 + u64::from(index) * u64::from(entry_size);

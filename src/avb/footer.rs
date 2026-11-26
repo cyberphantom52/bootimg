@@ -91,7 +91,7 @@ impl HashFooter {
             .descriptors
             .iter_mut()
             .find(|descriptor| matches!(descriptor, Descriptor::Hash { .. }))
-            .ok_or(Error::NoHashDescriptor)?;
+            .expect("a hash footer's vbmeta has a hash descriptor");
         update_hash(descriptor, payload)?;
         let descriptor = descriptor.clone();
         let blob = signer.sign(&mut self.vbmeta)?;
@@ -115,12 +115,6 @@ pub fn write_footer(
         vbmeta_offset: align(image_size, BLOCK_SIZE),
         vbmeta_size: vbmeta.len() as u64,
     };
-    if !partition_size.is_multiple_of(BLOCK_SIZE) {
-        return Err(Error::invalid(
-            "AVB partition size",
-            format!("{partition_size} is not a multiple of {BLOCK_SIZE}"),
-        ));
-    }
     if footer.vbmeta_offset + align(footer.vbmeta_size, BLOCK_SIZE) + BLOCK_SIZE > partition_size {
         return Err(Error::PartitionFull {
             size: image_size,

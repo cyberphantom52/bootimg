@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-use super::{check_page_size, size32};
 use crate::{
     Error, Result,
     util::{align, cstr, hex32, hex64, le32, le64, push_padded, put_cstr, slice},
@@ -64,7 +63,6 @@ impl VendorBoot {
             header
         };
         let page_size = le32(header, 12);
-        check_page_size(page_size.into())?;
         let page = u64::from(page_size);
         let header_size = u64::from(le32(header, 2096));
         let ramdisk_offset = align(header_size, page);
@@ -79,12 +77,6 @@ impl VendorBoot {
         if version == 4 && le32(header, 2116) > 0 {
             // Each table row is one ramdisk within the vendor ramdisk section.
             let (count, entry_size) = (le32(header, 2116), u64::from(le32(header, 2120)));
-            if entry_size < TABLE_ENTRY_SIZE {
-                return Err(Error::invalid(
-                    "vendor ramdisk table entry size",
-                    entry_size,
-                ));
-            }
             let table = slice(data, table_offset, table_size, "vendor ramdisk table")?;
             for index in 0..count as u64 {
                 let entry = slice(
@@ -133,19 +125,15 @@ impl VendorBoot {
     pub fn build(&self) -> Result<Vec<u8>> {
         let header = &self.header;
         let version = header.header_version;
-        if !matches!(version, 3 | 4) {
-            return Err(Error::unsupported("vendor_boot header version", version));
-        }
         let page = header.page_size as usize;
-        check_page_size(page as u64)?;
 
         // Vendor ramdisks are concatenated without padding; the table records where each starts.
         let mut ramdisk = Vec::new();
         let mut table = Vec::new();
         for entry in &self.ramdisks {
             let mut row = [0u8; TABLE_ENTRY_SIZE as usize];
-            row[0..4].copy_from_slice(&size32(&entry.data, "vendor ramdisk")?.to_le_bytes());
-            row[4..8].copy_from_slice(&size32(&ramdisk, "vendor ramdisk")?.to_le_bytes());
+            row[0..4].copy_from_slice(&(entry.data.len() as u32).to_le_bytes());
+            row[4..8].copy_from_slice(&(ramdisk.len() as u32).to_le_bytes());
             row[8..12].copy_from_slice(&entry.ramdisk_type.to_le_bytes());
             put_cstr(&mut row[12..44], &entry.name, "vendor ramdisk name")?;
             for (i, id) in entry.board_id.iter().enumerate() {
@@ -170,18 +158,18 @@ impl VendorBoot {
         put(h, 12, page as u32);
         put(h, 16, header.kernel_addr);
         put(h, 20, header.ramdisk_addr);
-        put(h, 24, size32(&ramdisk, "vendor ramdisk")?);
+        put(h, 24, ramdisk.len() as u32);
         put_cstr(&mut h[28..2076], &header.cmdline, "cmdline")?;
         put(h, 2076, header.tags_addr);
         put_cstr(&mut h[2080..2096], &header.name, "name")?;
         put(h, 2096, header_size);
-        put(h, 2100, size32(&self.dtb, "dtb")?);
+        put(h, 2100, self.dtb.len() as u32);
         h[2104..2112].copy_from_slice(&header.dtb_addr.to_le_bytes());
         if version == 4 {
             put(h, 2112, table.len() as u32);
             put(h, 2116, self.ramdisks.len() as u32);
             put(h, 2120, TABLE_ENTRY_SIZE as u32);
-            put(h, 2124, size32(&self.bootconfig, "bootconfig")?);
+            put(h, 2124, self.bootconfig.len() as u32);
         }
         push_padded(&mut out, &ramdisk, page);
         push_padded(&mut out, &self.dtb, page);

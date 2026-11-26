@@ -1,8 +1,6 @@
 use std::{io, path::PathBuf};
 use thiserror::Error;
 
-use crate::avb::Algorithm;
-
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[derive(Debug, Error)]
@@ -30,8 +28,6 @@ pub enum Error {
     PartitionFull { size: u64, partition_size: u64 },
     #[error("unsupported RSA key size {0}; AVB needs 2048, 4096 or 8192 bits")]
     KeySize(usize),
-    #[error("signing {0:?} metadata needs a key")]
-    NoKey(Algorithm),
     #[error("cannot read key {path}")]
     ReadKey {
         path: PathBuf,
@@ -40,8 +36,6 @@ pub enum Error {
     },
     #[error("{0} is not an RSA private key (PEM or DER)")]
     NotAKey(PathBuf),
-    #[error("the AVB metadata has no hash descriptor")]
-    NoHashDescriptor,
     #[error("RSA")]
     Rsa(#[from] rsa::Error),
     #[error("cannot compress or decompress {0}")]

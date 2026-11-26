@@ -8,7 +8,7 @@ mod vendor;
 pub use boot_image::{Addresses, BootHeader, BootImage};
 pub use vendor::{VendorBoot, VendorBootHeader, VendorRamdisk};
 
-use crate::{Error, Result, util::too_long};
+use crate::{Error, Result};
 
 /// Splits the packed `os_version` field into a version and a patch level.
 fn decode_os_version(raw: u32) -> (String, String) {
@@ -46,17 +46,6 @@ fn encode_os_version(version: &str, patch: &str) -> Result<u32> {
         return Err(invalid());
     }
     Ok((((a << 14) | (b << 7) | c) << 11) | ((year - 2000) << 4) | month)
-}
-
-fn size32(data: &[u8], name: &str) -> Result<u32> {
-    u32::try_from(data.len()).map_err(|_| too_long(name, data.len(), u32::MAX as usize))
-}
-
-fn check_page_size(page: u64) -> Result<()> {
-    if !page.is_power_of_two() || page < 2048 {
-        return Err(Error::invalid("page size", page));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

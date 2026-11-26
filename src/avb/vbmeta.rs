@@ -127,7 +127,7 @@ impl VbMeta {
     /// the algorithm's key size is adjusted to match the key.
     pub fn encode(&mut self, key: Option<&Key>) -> Result<Vec<u8>> {
         if self.algorithm != Algorithm::NONE {
-            let key = key.ok_or(Error::NoKey(self.algorithm))?;
+            let key = key.expect("signed vbmeta is encoded with a key");
             self.algorithm = self.algorithm.with_key_bits(key.bits())?;
             self.public_key = key.avb_public_key();
         }
