@@ -3,25 +3,20 @@
 use std::{fs, path::Path};
 
 use bootimg::{
+    Content, Image,
     avb::{self, Descriptor, Footer, Signature, VbMeta},
-    boot,
     compress::Compression,
-    dtb, dtbo,
+    dtb,
 };
 
-use crate::cli::{IoAt, Result};
+use crate::cli::{IoAt, Result, workspace::vendor_ramdisk_file};
 
 pub fn show(path: &Path) -> Result<()> {
     let data = fs::read(path).at(path)?;
-    let footer = Footer::parse(&data);
-    let payload = match footer {
-        Some(footer) => footer.payload(&data)?,
-        None => &data[..],
-    };
-
-    match payload.get(..4) {
-        Some(b"ANDR") => {
-            let (header, layout) = boot::parse_boot(payload)?;
+    let image = Image::parse(&data)?;
+    match &image.content {
+        Content::Boot(boot) => {
+            let header = &boot.header;
             say!(
                 "Boot image, header v{}, page size {}",
                 header.header_version,
@@ -33,60 +28,56 @@ pub fn show(path: &Path) -> Result<()> {
                 header.os_patch_level
             );
             print_cmdline(&header.cmdline);
-            print_layout(payload, &layout);
-            if let Some((_, offset, size)) =
-                layout.iter().find(|(name, ..)| name == "boot_signature")
-            {
-                let signature = &payload[*offset as usize..(offset + size) as usize];
-                if signature.starts_with(b"AVB0") {
-                    say!("  GKI boot signature:");
-                    print_vbmeta(signature, "    ")?;
-                }
+            print_part("kernel", &boot.kernel);
+            print_part("ramdisk", &boot.ramdisk);
+            print_part("second", &boot.second);
+            print_part("recovery_dtbo", &boot.recovery_dtbo);
+            print_part("dtb", &boot.dtb);
+            print_part("boot_signature", &boot.signature);
+            if boot.signature.starts_with(b"AVB0") {
+                say!("  GKI boot signature:");
+                print_vbmeta(&boot.signature, "    ")?;
             }
         }
-        Some(b"VNDR") => {
-            let (header, layout) = boot::parse_vendor_boot(payload)?;
+        Content::VendorBoot(vendor) => {
+            let header = &vendor.header;
             say!(
                 "Vendor boot image, header v{}, page size {}",
                 header.header_version,
                 header.page_size
             );
             print_cmdline(&header.cmdline);
-            print_layout(payload, &layout);
-            for entry in &header.ramdisks {
-                say!(
-                    "  {}: type {}, name {:?}",
-                    entry.file,
-                    entry.ramdisk_type,
-                    entry.name
-                );
+            for (index, ramdisk) in vendor.ramdisks.iter().enumerate() {
+                let name = vendor_ramdisk_file(header.header_version, index);
+                print_part(&name, &ramdisk.data);
+                if header.header_version == 4 {
+                    say!("    type {}, name {:?}", ramdisk.ramdisk_type, ramdisk.name);
+                }
             }
+            print_part("dtb", &vendor.dtb);
+            print_part("bootconfig", &vendor.bootconfig);
         }
-        Some(b"AVB0") => {
+        Content::Vbmeta { .. } => {
             say!("vbmeta image");
-            print_vbmeta(payload, "  ")?;
+            print_vbmeta(&data, "  ")?;
         }
-        Some([0xd7, 0xb7, 0xab, 0x1e]) => {
-            let (table, _) = dtbo::parse_dtbo(payload)?;
+        Content::Dtbo(dtbo) => {
             say!(
                 "DTBO image, version {}, {} entries",
-                table.version,
-                table.entries.len()
+                dtbo.version,
+                dtbo.entries.len()
             );
-            for entry in &table.entries {
-                say!("  {}: id {:#x}, rev {:#x}", entry.file, entry.id, entry.rev);
+            for (index, entry) in dtbo.entries.iter().enumerate() {
+                say!("  {index}: id {:#x}, rev {:#x}", entry.id, entry.rev);
             }
         }
-        Some([0xd0, 0x0d, 0xfe, 0xed]) => {
-            say!("Device tree blob, {} trees", dtb::split(payload).len());
-        }
-        _ => {
-            let format = "a boot, vendor_boot, vbmeta, dtbo or dtb image";
-            return Err(bootimg::Error::Format(format).into());
+        Content::Dtb { data } => {
+            say!("Device tree blob, {} trees", dtb::split(data).len());
         }
     }
 
-    if let Some(footer) = footer {
+    if let Some(footer) = Footer::parse(&data) {
+        let payload = footer.payload(&data)?;
         say!(
             "AVB footer: partition size {}, image size {}",
             data.len(),
@@ -94,8 +85,7 @@ pub fn show(path: &Path) -> Result<()> {
         );
         let vbmeta = footer.vbmeta(&data)?;
         print_vbmeta(vbmeta, "  ")?;
-        let (vbmeta, _) = VbMeta::parse(vbmeta)?;
-        for descriptor in &vbmeta.descriptors {
+        for descriptor in &VbMeta::parse(vbmeta)?.descriptors {
             if let Descriptor::Hash {
                 hash_algorithm,
                 salt,
@@ -127,20 +117,22 @@ fn print_cmdline(cmdline: &str) {
     }
 }
 
-fn print_layout(payload: &[u8], layout: &boot::Layout) {
-    for (name, offset, size) in layout {
-        let data = &payload[*offset as usize..(offset + size) as usize];
-        let detail = if name.contains("ramdisk") {
-            Compression::detect(data).map_or(String::new(), |c| format!(", {}", c.name()))
-        } else {
-            String::new()
-        };
-        say!("  {name}: {size} bytes at {offset:#x}{detail}");
+/// A component's size, and a ramdisk's compression.
+fn print_part(name: &str, data: &[u8]) {
+    if data.is_empty() {
+        return;
     }
+    let detail = if name.contains("ramdisk") {
+        Compression::detect(data).map_or(String::new(), |c| format!(", {}", c.name()))
+    } else {
+        String::new()
+    };
+    say!("  {name}: {} bytes{detail}", data.len());
 }
 
 fn print_vbmeta(data: &[u8], indent: &str) -> Result<()> {
-    let (vbmeta, signature) = VbMeta::parse(data)?;
+    let vbmeta = VbMeta::parse(data)?;
+    let signature = VbMeta::verify(data)?;
     let key = avb::known_key(&vbmeta.public_key).unwrap_or_else(|| "a vendor key".into());
     let signature = match signature {
         Signature::Unsigned => "unsigned".to_string(),

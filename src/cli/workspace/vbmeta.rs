@@ -3,18 +3,18 @@
 use std::{fs, path::Path};
 
 use crate::cli::{Error, IoAt, Result};
-use bootimg::avb::{self, Descriptor, VbMeta};
+use bootimg::avb::{Descriptor, Signer, VbMeta};
 
 /// Replaces the hash descriptor for `descriptor`'s partition in the vbmeta
 /// image at `path`, re-signs it and writes `<name>.signed` next to `output`.
 pub(super) fn update(
     path: &Path,
     descriptor: &Descriptor,
-    key: Option<&Path>,
+    signer: &Signer,
     output: &Path,
 ) -> Result<()> {
     let data = fs::read(path).at(path)?;
-    let (mut vbmeta, _) = VbMeta::parse(&data).map_err(|source| Error::VbmetaImage {
+    let mut vbmeta = VbMeta::parse(&data).map_err(|source| Error::VbmetaImage {
         path: path.to_path_buf(),
         source,
     })?;
@@ -42,8 +42,7 @@ pub(super) fn update(
             return Ok(());
         }
     }
-    let key = avb::signing_key(vbmeta.algorithm, key)?;
-    let mut image = vbmeta.encode(key.as_ref())?;
+    let mut image = signer.sign(&mut vbmeta)?;
     if image.len() < data.len() {
         image.resize(data.len(), 0);
     }

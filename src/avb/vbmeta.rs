@@ -38,47 +38,44 @@ pub enum Signature {
     Invalid,
 }
 
-impl VbMeta {
-    /// Parses a vbmeta blob, returning it with the result of checking its signature.
-    pub fn parse(data: &[u8]) -> Result<(Self, Signature)> {
-        let header = slice(data, 0, HEADER_SIZE as u64, "vbmeta header")?;
-        if &header[..4] != b"AVB0" {
-            return Err(Error::Format("a vbmeta blob"));
-        }
-        let auth_size = be64(header, 12);
-        let aux_size = be64(header, 20);
-        let algorithm = Algorithm::from_id(be32(header, 28))?;
-        let auth = slice(
-            data,
-            HEADER_SIZE as u64,
-            auth_size,
-            "vbmeta authentication block",
-        )?;
-        let aux = slice(
-            data,
-            HEADER_SIZE as u64 + auth_size,
-            aux_size,
-            "vbmeta auxiliary block",
-        )?;
-        // A field located by an (offset, size) pair in the header.
-        let field = |block: &[u8], offset_at: usize, what: &str| -> Result<Vec<u8>> {
-            Ok(slice(
-                block,
-                be64(header, offset_at),
-                be64(header, offset_at + 8),
-                what,
-            )?
-            .to_vec())
-        };
+/// The header, authentication block and auxiliary block of a vbmeta blob.
+fn blocks(data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
+    let header = slice(data, 0, HEADER_SIZE as u64, "vbmeta header")?;
+    if &header[..4] != b"AVB0" {
+        return Err(Error::Format("a vbmeta blob"));
+    }
+    let (auth_size, aux_size) = (be64(header, 12), be64(header, 20));
+    let auth = slice(
+        data,
+        HEADER_SIZE as u64,
+        auth_size,
+        "vbmeta authentication block",
+    )?;
+    let aux = slice(
+        data,
+        HEADER_SIZE as u64 + auth_size,
+        aux_size,
+        "vbmeta auxiliary block",
+    )?;
+    Ok((header, auth, aux))
+}
 
-        let descriptor_data = field(aux, 96, "vbmeta descriptors")?;
+/// A field of `block` located by the (offset, size) pair at `at` in the header.
+fn field<'a>(header: &[u8], block: &'a [u8], at: usize, what: &str) -> Result<&'a [u8]> {
+    slice(block, be64(header, at), be64(header, at + 8), what)
+}
+
+impl VbMeta {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let (header, _, aux) = blocks(data)?;
+        let descriptor_data = field(header, aux, 96, "vbmeta descriptors")?;
         let mut descriptors = Vec::new();
         let mut offset = 0;
         while offset + 16 <= descriptor_data.len() {
-            let tag = be64(&descriptor_data, offset);
-            let len = be64(&descriptor_data, offset + 8);
+            let tag = be64(descriptor_data, offset);
+            let len = be64(descriptor_data, offset + 8);
             let body = slice(
-                &descriptor_data,
+                descriptor_data,
                 offset as u64 + 16,
                 len,
                 "vbmeta descriptor",
@@ -91,38 +88,39 @@ impl VbMeta {
             }));
             offset += 16 + len as usize;
         }
-
-        let public_key = field(aux, 64, "vbmeta public key")?;
-        let vbmeta = Self {
+        Ok(Self {
             required_libavb_version_major: be32(header, 4),
             required_libavb_version_minor: be32(header, 8),
-            algorithm,
+            algorithm: Algorithm::from_id(be32(header, 28))?,
             rollback_index: be64(header, 112),
             flags: be32(header, 120),
             rollback_index_location: be32(header, 124),
             release_string: cstr(&header[128..176]),
             descriptors,
-            public_key_metadata: field(aux, 80, "vbmeta public key metadata")?,
-            public_key,
-        };
+            public_key: field(header, aux, 64, "vbmeta public key")?.to_vec(),
+            public_key_metadata: field(header, aux, 80, "vbmeta public key metadata")?.to_vec(),
+        })
+    }
 
-        let signature = if algorithm == Algorithm::NONE {
-            Signature::Unsigned
+    /// Checks the signature of the vbmeta blob `data` against its public key.
+    pub fn verify(data: &[u8]) -> Result<Signature> {
+        let (header, auth, aux) = blocks(data)?;
+        let algorithm = Algorithm::from_id(be32(header, 28))?;
+        if algorithm == Algorithm::NONE {
+            return Ok(Signature::Unsigned);
+        }
+        let hash = field(header, auth, 32, "vbmeta hash")?;
+        let signature = field(header, auth, 48, "vbmeta signature")?;
+        let public_key = field(header, aux, 64, "vbmeta public key")?;
+        let valid = hash == algorithm.digest(&[header, aux].concat())
+            && decode_public_key(public_key)
+                .and_then(|key| Ok(key.verify(algorithm.scheme(), hash, signature)?))
+                .is_ok();
+        Ok(if valid {
+            Signature::Valid
         } else {
-            let hash = field(auth, 32, "vbmeta hash")?;
-            let sig = field(auth, 48, "vbmeta signature")?;
-            let message = [header, aux].concat();
-            let valid = hash == algorithm.digest(&message)
-                && decode_public_key(&vbmeta.public_key)
-                    .and_then(|key| Ok(key.verify(algorithm.scheme(), &hash, &sig)?))
-                    .is_ok();
-            if valid {
-                Signature::Valid
-            } else {
-                Signature::Invalid
-            }
-        };
-        Ok((vbmeta, signature))
+            Signature::Invalid
+        })
     }
 
     /// Encodes the vbmeta blob. A key is required unless the algorithm is NONE;
@@ -235,21 +233,19 @@ mod tests {
         let mut blob = original.encode(Some(&key)).unwrap();
         // The algorithm follows the key size and keeps its digest.
         assert_eq!(original.algorithm, Algorithm::SHA512_RSA2048);
-        let (parsed, signature) = VbMeta::parse(&blob).unwrap();
-        assert_eq!((parsed, signature), (original, Signature::Valid));
+        assert_eq!(VbMeta::parse(&blob).unwrap(), original);
+        assert_eq!(VbMeta::verify(&blob).unwrap(), Signature::Valid);
 
         let last = blob.len() - 1;
         blob[last] ^= 1;
-        assert_eq!(VbMeta::parse(&blob).unwrap().1, Signature::Invalid);
+        assert_eq!(VbMeta::verify(&blob).unwrap(), Signature::Invalid);
     }
 
     #[test]
     fn unsigned_metadata_needs_no_key() {
         let mut original = vbmeta(Algorithm::NONE);
         let blob = original.encode(None).unwrap();
-        assert_eq!(
-            VbMeta::parse(&blob).unwrap(),
-            (original, Signature::Unsigned)
-        );
+        assert_eq!(VbMeta::parse(&blob).unwrap(), original);
+        assert_eq!(VbMeta::verify(&blob).unwrap(), Signature::Unsigned);
     }
 }

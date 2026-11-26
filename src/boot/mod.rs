@@ -3,26 +3,12 @@
 
 mod boot_image;
 mod gki;
-mod image;
 mod vendor;
 
-pub use boot_image::{Addresses, BootHeader, build_boot, parse_boot};
-pub use gki::resign_gki;
-pub use image::{Header, Image};
-pub use vendor::{VendorBootHeader, VendorRamdisk, build_vendor_boot, parse_vendor_boot};
+pub use boot_image::{Addresses, BootHeader, BootImage};
+pub use vendor::{VendorBoot, VendorBootHeader, VendorRamdisk};
 
-use std::collections::BTreeMap;
-
-use crate::{
-    Error, Result,
-    util::{align, too_long},
-};
-
-/// Component name to contents.
-pub type Components = BTreeMap<String, Vec<u8>>;
-
-/// A component's name and byte range within the image.
-pub type Layout = Vec<(String, u64, u64)>;
+use crate::{Error, Result, util::too_long};
 
 /// Splits the packed `os_version` field into a version and a patch level.
 fn decode_os_version(raw: u32) -> (String, String) {
@@ -60,21 +46,6 @@ fn encode_os_version(version: &str, patch: &str) -> Result<u32> {
         return Err(invalid());
     }
     Ok((((a << 14) | (b << 7) | c) << 11) | ((year - 2000) << 4) | month)
-}
-
-/// The end of the last component in `layout`, page-aligned: everything after is
-/// signatures or padding.
-pub fn content_end(layout: &Layout, page_size: u32) -> u64 {
-    let end = layout
-        .iter()
-        .map(|(_, start, size)| start + size)
-        .max()
-        .unwrap_or(0);
-    align(end.max(1), u64::from(page_size))
-}
-
-fn component<'a>(components: &'a Components, name: &str) -> &'a [u8] {
-    components.get(name).map_or(&[], Vec::as_slice)
 }
 
 fn size32(data: &[u8], name: &str) -> Result<u32> {

@@ -1,16 +1,24 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
-use super::{AvbInfo, ImageInfo, STATE_DIR, State, Workspace, detect, split_footer};
+use super::{STATE_DIR, State, Workspace, dtbo_file, vendor_ramdisk_file};
 use crate::cli::{Error, IoAt, Result};
 use bootimg::{
-    avb::{self, VbMeta},
-    boot, dtbo,
+    Content, Image,
+    avb::{self, Footer, Signature, VbMeta},
 };
 
 pub fn unpack(input: &Path, dir: &Path, force: bool) -> Result<()> {
     let data = fs::read(input).at(input)?;
-    let (payload, footer) = split_footer(&data)?;
-    let format = detect(payload)?;
+    let image = Image::parse(&data)?;
+    let vbmeta = match Footer::parse(&data) {
+        Some(footer) => Some(footer.vbmeta(&data)?),
+        None => data.starts_with(b"AVB0").then_some(&data[..]),
+    };
+    if let Some(vbmeta) = vbmeta
+        && VbMeta::verify(vbmeta)? == Signature::Invalid
+    {
+        eprintln!("warning: the AVB signature does not verify");
+    }
 
     if dir.exists() {
         let empty = fs::read_dir(dir).at(dir)?.next().is_none();
@@ -36,74 +44,64 @@ pub fn unpack(input: &Path, dir: &Path, force: bool) -> Result<()> {
     fs::write(&original, &data).at(&original)?;
 
     let mut contents = Vec::new();
-    let info = match format {
-        "boot" => {
-            let (header, layout) = boot::parse_boot(payload)?;
-            report_tail(payload, boot::content_end(&layout, header.page_size));
-            for (name, offset, size) in layout {
-                let bytes = &payload[offset as usize..(offset + size) as usize];
-                contents.push(match name.as_str() {
-                    "ramdisk" => ws.unpack_ramdisk(&name, bytes)?,
-                    "dtb" => ws.unpack_dtb(&name, bytes)?,
+    let format = match &image.content {
+        Content::Boot(boot) => {
+            for (name, data) in [
+                ("kernel", &boot.kernel),
+                ("ramdisk", &boot.ramdisk),
+                ("second", &boot.second),
+                ("recovery_dtbo", &boot.recovery_dtbo),
+                ("dtb", &boot.dtb),
+                ("boot_signature", &boot.signature),
+            ] {
+                if data.is_empty() {
+                    continue;
+                }
+                contents.push(match name {
+                    "ramdisk" => ws.unpack_ramdisk(name, data)?,
+                    "dtb" => ws.unpack_dtb(name, data)?,
                     _ => {
-                        ws.write(&name, bytes)?;
-                        name
+                        ws.write(name, data)?;
+                        name.to_string()
                     }
                 });
             }
-            ImageInfo::Boot { header }
+            "boot"
         }
-        "vendor_boot" => {
-            let (header, layout) = boot::parse_vendor_boot(payload)?;
-            report_tail(payload, boot::content_end(&layout, header.page_size));
-            for (name, offset, size) in layout {
-                let bytes = &payload[offset as usize..(offset + size) as usize];
-                contents.push(match name.as_str() {
-                    "dtb" => ws.unpack_dtb(&name, bytes)?,
-                    "bootconfig" => {
-                        ws.write(&name, bytes)?;
-                        name
-                    }
-                    _ => ws.unpack_ramdisk(&name, bytes)?,
-                });
+        Content::VendorBoot(vendor) => {
+            for (index, ramdisk) in vendor.ramdisks.iter().enumerate() {
+                let name = vendor_ramdisk_file(vendor.header.header_version, index);
+                contents.push(ws.unpack_ramdisk(&name, &ramdisk.data)?);
             }
-            ImageInfo::VendorBoot { header }
+            if !vendor.dtb.is_empty() {
+                contents.push(ws.unpack_dtb("dtb", &vendor.dtb)?);
+            }
+            if !vendor.bootconfig.is_empty() {
+                ws.write("bootconfig", &vendor.bootconfig)?;
+                contents.push("bootconfig".into());
+            }
+            "vendor_boot"
         }
-        "vbmeta" => {
-            if footer.is_some() {
-                return Err(Error::FooterOnVbmeta);
-            }
-            let (vbmeta, signature) = VbMeta::parse(payload)?;
-            if signature == avb::Signature::Invalid {
-                eprintln!("warning: the vbmeta signature does not verify");
-            }
-            ws.write_json(
-                "avb.json",
-                &AvbInfo {
-                    partition_size: data.len() as u64,
-                    vbmeta,
-                },
-            )?;
-            contents.push("avb.json".into());
-            ImageInfo::Vbmeta
+        Content::Vbmeta { vbmeta, .. } => {
+            contents.push(format!("image.json ({})", describe_vbmeta(vbmeta)));
+            "vbmeta"
         }
-        "dtbo" => {
-            let (table, trees) = dtbo::parse_dtbo(payload)?;
-            for (entry, tree) in table.entries.iter().zip(&trees) {
-                contents.push(ws.unpack_dtb(&entry.file, tree)?);
+        Content::Dtbo(dtbo) => {
+            for (index, entry) in dtbo.entries.iter().enumerate() {
+                contents.push(ws.unpack_dtb(&dtbo_file(index), &entry.tree)?);
             }
-            ImageInfo::Dtbo { table }
+            "dtbo"
         }
-        _ => {
-            contents.push(ws.unpack_dtb("dtb", payload)?);
-            ImageInfo::Dtb
+        Content::Dtb { data } => {
+            contents.push(ws.unpack_dtb("dtb", data)?);
+            "dtb"
         }
     };
-    if let Some(footer) = &footer {
+    if let Some(footer) = &image.footer {
         ws.write_json("avb.json", footer)?;
         contents.push(format!("avb.json ({})", describe_vbmeta(&footer.vbmeta)));
     }
-    ws.write_json("image.json", &info)?;
+    ws.write_json("image.json", &image.content)?;
     ws.save_state()?;
 
     say!(
@@ -115,17 +113,6 @@ pub fn unpack(input: &Path, dir: &Path, force: bool) -> Result<()> {
         say!("  {line}");
     }
     Ok(())
-}
-
-fn report_tail(payload: &[u8], end: u64) {
-    let tail = payload.get(end as usize..).unwrap_or_default();
-    if tail.iter().any(|&b| b != 0) {
-        eprintln!(
-            "warning: {} bytes of unrecognized data follow the image (e.g. a vendor or \
-             VB1 signature); they are kept only while the image is left unchanged",
-            tail.len()
-        );
-    }
 }
 
 fn describe_vbmeta(vbmeta: &VbMeta) -> String {

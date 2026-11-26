@@ -6,13 +6,14 @@ use rsa::{
 };
 use std::path::Path;
 
-use super::Algorithm;
+use super::{Algorithm, VbMeta};
 use crate::{
     Error, Result,
     util::{be32, slice},
 };
 
 /// An RSA signing key.
+#[derive(Clone)]
 pub struct Key {
     key: RsaPrivateKey,
     pub description: String,
@@ -119,16 +120,35 @@ pub fn known_key(public_key: &[u8]) -> Option<String> {
     })
 }
 
-/// Selects the key for re-signing metadata that used `algorithm`: the user's
-/// key, else the AOSP test key of the size the original key had.
-pub fn signing_key(algorithm: Algorithm, user_key: Option<&Path>) -> Result<Option<Key>> {
-    if algorithm == Algorithm::NONE {
-        return Ok(None);
+/// The key metadata is re-signed with.
+pub enum Signer {
+    /// The AOSP test key of the size the metadata's original key had.
+    TestKeys,
+    Key(Box<Key>),
+}
+
+impl Signer {
+    /// The key at `path`, or the test keys.
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        Ok(match path {
+            Some(path) => Self::Key(Box::new(Key::load(path)?)),
+            None => Self::TestKeys,
+        })
     }
-    Ok(Some(match user_key {
-        Some(path) => Key::load(path)?,
-        None => Key::test_key(algorithm.key_bits())?,
-    }))
+
+    /// The key for metadata signed with `algorithm`; none for unsigned metadata.
+    pub fn key(&self, algorithm: Algorithm) -> Result<Option<Key>> {
+        Ok(match (self, algorithm) {
+            (_, Algorithm::NONE) => None,
+            (Self::Key(key), _) => Some(Key::clone(key)),
+            (Self::TestKeys, _) => Some(Key::test_key(algorithm.key_bits())?),
+        })
+    }
+
+    /// Encodes `vbmeta`, signed with its key.
+    pub fn sign(&self, vbmeta: &mut VbMeta) -> Result<Vec<u8>> {
+        vbmeta.encode(self.key(vbmeta.algorithm)?.as_ref())
+    }
 }
 
 #[cfg(test)]

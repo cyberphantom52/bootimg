@@ -1,8 +1,8 @@
 //! Unpacking images into editable workspaces and packing them back.
 //!
-//! A workspace holds `image.json` (editable header fields), `avb.json` (AVB
-//! metadata, when present), one file per image component, expanded ramdisks
-//! and decompiled device trees. Unpack records a
+//! A workspace holds `image.json` (the image's editable metadata: headers,
+//! tables, or a vbmeta image's vbmeta), `avb.json` (an AVB footer, when present),
+//! one file per image component, expanded ramdisks and decompiled device trees. Unpack records a
 //! hash of everything it writes; pack rebuilds only what changed and otherwise
 //! reuses the original bytes, so an untouched workspace repacks to an identical
 //! image.
@@ -24,27 +24,22 @@ use std::{
 };
 
 use crate::cli::{Error, IoAt, Result, ramdisk, sha256_hex};
-use bootimg::{
-    avb::{self, HashFooter},
-    boot::{BootHeader, VendorBootHeader},
-    dtbo::Dtbo,
-};
 
 const STATE_DIR: &str = ".bootimg";
 
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "format", rename_all = "snake_case")]
-pub enum ImageInfo {
-    Boot { header: BootHeader },
-    VendorBoot { header: VendorBootHeader },
-    Vbmeta,
-    Dtbo { table: Dtbo },
-    Dtb,
+/// The workspace name of a vendor_boot image's ramdisk.
+pub fn vendor_ramdisk_file(header_version: u32, index: usize) -> String {
+    if header_version == 3 {
+        "vendor_ramdisk".into()
+    } else {
+        format!("vendor_ramdisk.{index}")
+    }
 }
 
-/// `avb.json`: an AVB footer, or for a vbmeta image, its metadata and the size
-/// it is padded to.
-pub type AvbInfo = HashFooter;
+/// The workspace name of a DTBO image's device tree.
+fn dtbo_file(index: usize) -> String {
+    format!("dtbo.{index}.dtb")
+}
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
@@ -144,28 +139,4 @@ impl Workspace {
         let state = serde_json::to_vec_pretty(&self.state).expect("workspace state serializes");
         fs::write(&path, state).at(&path)
     }
-}
-
-/// Detected input format, from the payload's magic bytes.
-fn detect(payload: &[u8]) -> Result<&'static str> {
-    Ok(match payload {
-        [b'A', b'N', b'D', b'R', b'O', b'I', b'D', b'!', ..] => "boot",
-        [b'V', b'N', b'D', b'R', b'B', b'O', b'O', b'T', ..] => "vendor_boot",
-        [b'A', b'V', b'B', b'0', ..] => "vbmeta",
-        [0xd7, 0xb7, 0xab, 0x1e, ..] => "dtbo",
-        [0xd0, 0x0d, 0xfe, 0xed, ..] => "dtb",
-        _ => {
-            let format = "a boot, vendor_boot, vbmeta, dtbo or dtb image";
-            return Err(bootimg::Error::Format(format).into());
-        }
-    })
-}
-
-/// The image without its AVB footer and the parsed footer metadata.
-fn split_footer(data: &[u8]) -> Result<(&[u8], Option<AvbInfo>)> {
-    let (payload, footer, signature) = HashFooter::split(data)?;
-    if signature == avb::Signature::Invalid {
-        eprintln!("warning: the AVB footer signature does not verify");
-    }
-    Ok((payload, footer))
 }

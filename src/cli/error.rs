@@ -26,8 +26,6 @@ pub enum Error {
     NotAWorkspace(PathBuf),
     #[error("{0} already exists; use --force to replace a previous workspace")]
     WorkspaceExists(PathBuf),
-    #[error("a vbmeta image with an AVB footer")]
-    FooterOnVbmeta,
     #[error("invalid --vbmeta image {path}")]
     VbmetaImage {
         path: PathBuf,

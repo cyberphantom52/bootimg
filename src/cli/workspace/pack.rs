@@ -4,12 +4,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{AvbInfo, ImageInfo, Workspace, vbmeta};
+use super::{Workspace, dtbo_file, vbmeta, vendor_ramdisk_file};
 use crate::cli::{Error, IoAt, Result};
 use bootimg::{
-    avb::{self, Descriptor},
-    boot::{self, Components},
-    dtbo,
+    Content,
+    avb::{Algorithm, Descriptor, HashFooter, Signer},
 };
 
 pub struct PackOptions<'a> {
@@ -20,14 +19,12 @@ pub struct PackOptions<'a> {
 
 pub fn pack(dir: &Path, options: &PackOptions) -> Result<()> {
     let ws = Workspace::open(dir)?;
+    let signer = Signer::load(options.key)?;
     let original = ws.original()?;
-    let (original_payload, ..) = avb::HashFooter::split(&original)?;
-    let info: ImageInfo = ws.read_json("image.json")?;
-    let avb_info: Option<AvbInfo> = ws
+    let footer: Option<HashFooter> = ws
         .exists("avb.json")
         .then(|| ws.read_json("avb.json"))
         .transpose()?;
-
     let changed = ws.changed_files()?;
     let output = match options.output {
         Some(path) => path.to_path_buf(),
@@ -40,10 +37,10 @@ pub fn pack(dir: &Path, options: &PackOptions) -> Result<()> {
             output.display()
         );
         if let Some(path) = options.vbmeta {
-            let descriptor = avb_info
-                .and_then(|info| info.vbmeta.descriptors.into_iter().find(is_hash))
+            let descriptor = footer
+                .and_then(|footer| footer.vbmeta.descriptors.into_iter().find(is_hash))
                 .ok_or(Error::NoFooterForVbmeta)?;
-            vbmeta::update(path, &descriptor, options.key, &output)?;
+            vbmeta::update(path, &descriptor, &signer, &output)?;
         }
         return Ok(());
     }
@@ -51,48 +48,28 @@ pub fn pack(dir: &Path, options: &PackOptions) -> Result<()> {
         say!("Changed: {}", changed.join(", "));
     }
 
-    // Only AVB metadata edits keep the original payload; a vbmeta image is
-    // nothing but its metadata.
-    let payload_changed = changed.iter().any(|name| name != "avb.json");
-    let image = if matches!(info, ImageInfo::Vbmeta) {
-        Vec::new()
-    } else if payload_changed {
-        build_payload(&ws, &info, options.key)?
+    let content = content(&ws)?;
+    // Edits to the footer alone keep the original image it signs.
+    let payload = if footer.is_some() && changed.iter().all(|name| name == "avb.json") {
+        HashFooter::split(&original)?.0.to_vec()
     } else {
-        original_payload.to_vec()
+        content.build(&signer)?
     };
-
     let mut file = fs::File::create(&output).at(&output)?;
-    let mut new_descriptor = None;
-    match avb_info {
-        Some(mut avb_info) => {
-            let key = avb::signing_key(avb_info.vbmeta.algorithm, options.key)?;
-            if matches!(info, ImageInfo::Vbmeta) {
-                let mut blob = avb_info.vbmeta.encode(key.as_ref())?;
-                if (blob.len() as u64) < avb_info.partition_size {
-                    blob.resize(avb_info.partition_size as usize, 0);
-                }
-                file.write_all(&blob).at(&output)?;
-            } else {
-                file.write_all(&image).at(&output)?;
-                new_descriptor = Some(avb_info.write(&mut file, &image, options.key)?);
-            }
-            match &key {
-                Some(key) => say!(
-                    "Signed {:?} with {}",
-                    avb_info.vbmeta.algorithm,
-                    key.description
-                ),
-                None => say!("AVB metadata updated (algorithm NONE, unsigned)"),
-            }
-        }
-        None => file.write_all(&image).at(&output)?,
+    file.write_all(&payload).at(&output)?;
+    if let Content::Vbmeta { vbmeta, .. } = &content {
+        report_signing(&signer, vbmeta.algorithm)?;
+    }
+    let mut descriptor = None;
+    if let Some(mut footer) = footer {
+        descriptor = Some(footer.write(&mut file, &payload, &signer)?);
+        report_signing(&signer, footer.vbmeta.algorithm)?;
     }
     say!("Wrote {}", output.display());
 
     if let Some(path) = options.vbmeta {
-        let descriptor = new_descriptor.ok_or(Error::NoFooterForVbmeta)?;
-        vbmeta::update(path, &descriptor, options.key, &output)?;
+        let descriptor = descriptor.ok_or(Error::NoFooterForVbmeta)?;
+        vbmeta::update(path, &descriptor, &signer, &output)?;
     }
     Ok(())
 }
@@ -101,56 +78,58 @@ fn is_hash(descriptor: &Descriptor) -> bool {
     matches!(descriptor, Descriptor::Hash { .. })
 }
 
-fn build_payload(ws: &Workspace, info: &ImageInfo, key: Option<&Path>) -> Result<Vec<u8>> {
-    let mut components = Components::new();
-    let mut add = |name: &str, data: Option<Vec<u8>>| {
-        if let Some(data) = data {
-            components.insert(name.to_string(), data);
+fn report_signing(signer: &Signer, algorithm: Algorithm) -> Result<()> {
+    match signer.key(algorithm)? {
+        Some(key) => say!(
+            "Signed {:?} with {}",
+            algorithm.with_key_bits(key.bits())?,
+            key.description
+        ),
+        None => say!("AVB metadata updated (algorithm NONE, unsigned)"),
+    }
+    Ok(())
+}
+
+/// The image's metadata from `image.json`, with its components from the
+/// workspace's files.
+fn content(ws: &Workspace) -> Result<Content> {
+    let mut content: Content = ws.read_json("image.json")?;
+    match &mut content {
+        Content::Boot(boot) => {
+            for (name, data) in [
+                ("kernel", &mut boot.kernel),
+                ("second", &mut boot.second),
+                ("recovery_dtbo", &mut boot.recovery_dtbo),
+                ("boot_signature", &mut boot.signature),
+            ] {
+                *data = ws.read_optional(name)?.unwrap_or_default();
+            }
+            boot.ramdisk = ws.pack_ramdisk("ramdisk")?.unwrap_or_default();
+            boot.dtb = ws.pack_dtb("dtb")?.unwrap_or_default();
         }
-    };
-    Ok(match info {
-        ImageInfo::Boot { header } => {
-            for name in ["kernel", "second", "recovery_dtbo", "boot_signature"] {
-                add(name, ws.read_optional(name)?);
+        Content::VendorBoot(vendor) => {
+            let version = vendor.header.header_version;
+            for (index, ramdisk) in vendor.ramdisks.iter_mut().enumerate() {
+                let name = vendor_ramdisk_file(version, index);
+                ramdisk.data = ws
+                    .pack_ramdisk(&name)?
+                    .ok_or_else(|| Error::Missing(format!("{name}.img")))?;
             }
-            add("ramdisk", ws.pack_ramdisk("ramdisk")?);
-            add("dtb", ws.pack_dtb("dtb")?);
-            let signature_edited = ws.recorded("boot_signature") && ws.changed("boot_signature")?;
-            let mut image = boot::build_boot(header, &components)?;
-            if header.header_version == 4
-                && !signature_edited
-                && boot::resign_gki(&mut image, &components, key)?
-            {
-                say!("Regenerated the GKI boot signature");
-            }
-            image
+            vendor.dtb = ws.pack_dtb("dtb")?.unwrap_or_default();
+            vendor.bootconfig = ws.read_optional("bootconfig")?.unwrap_or_default();
         }
-        ImageInfo::VendorBoot { header } => {
-            if header.ramdisks.is_empty() {
-                add("vendor_ramdisk", ws.pack_ramdisk("vendor_ramdisk")?);
+        Content::Dtbo(dtbo) => {
+            for (index, entry) in dtbo.entries.iter_mut().enumerate() {
+                let name = dtbo_file(index);
+                entry.tree = ws.pack_dtb(&name)?.ok_or(Error::Missing(name))?;
             }
-            for entry in &header.ramdisks {
-                let data = ws.pack_ramdisk(&entry.file)?;
-                let data = data.ok_or_else(|| Error::Missing(format!("{}.img", entry.file)))?;
-                add(&entry.file, Some(data));
-            }
-            add("dtb", ws.pack_dtb("dtb")?);
-            add("bootconfig", ws.read_optional("bootconfig")?);
-            boot::build_vendor_boot(header, &components)?
         }
-        ImageInfo::Dtbo { table } => {
-            let mut trees = Vec::new();
-            for entry in &table.entries {
-                trees.push(
-                    ws.pack_dtb(&entry.file)?
-                        .ok_or_else(|| Error::Missing(entry.file.clone()))?,
-                );
-            }
-            dtbo::build_dtbo(table, &trees)?
+        Content::Dtb { data } => {
+            *data = ws
+                .pack_dtb("dtb")?
+                .ok_or_else(|| Error::Missing("dtb".into()))?;
         }
-        ImageInfo::Dtb => ws
-            .pack_dtb("dtb")?
-            .ok_or_else(|| Error::Missing("dtb".into()))?,
-        ImageInfo::Vbmeta => unreachable!(),
-    })
+        Content::Vbmeta { .. } => {}
+    }
+    Ok(content)
 }

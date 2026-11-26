@@ -17,7 +17,9 @@ pub mod cpio;
 pub mod dtb;
 pub mod dtbo;
 mod error;
+mod image;
 pub mod ramdisk;
 mod util;
 
 pub use error::{Error, Result};
+pub use image::{Content, Image};

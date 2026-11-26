@@ -27,11 +27,13 @@ handled on all of them.
 
 `unpack` writes everything editable into a directory:
 
-- `image.json`: header fields such as `cmdline`, `os_version`, `os_patch_level`,
-  load addresses and the vendor ramdisk table.
-- `avb.json`: AVB metadata from the footer or vbmeta image. This includes flags
-  (set `flags` to 2 to disable verification), rollback index, properties and
-  descriptors.
+- `image.json`: the image's metadata. For a boot image, header fields such as
+  `cmdline`, `os_version`, `os_patch_level` and load addresses; for vendor_boot,
+  also the vendor ramdisk table; for DTBO, the entry table; for a vbmeta image,
+  its AVB metadata.
+- `avb.json`: the AVB footer's metadata, for an image that has one.
+- AVB metadata includes flags (set `flags` to 2 to disable verification),
+  rollback index, properties and descriptors.
 - Raw components: `kernel`, `second`, `dtb`, `bootconfig`, ...
 - Ramdisks:
   - `ramdisk.img`: the original compressed ramdisk.
@@ -51,8 +53,8 @@ handled on all of them.
   - The ramdisk is recompressed in its original format, keeping the xz check
     type and using lz4 legacy HC.
 - **Device trees:** edit the `.dts`, or replace the blob, but not both.
-- **Vendor ramdisk table:** add, remove or reorder rows in `image.json`. Each
-  row names its ramdisk.
+- **Vendor ramdisk table:** add, remove or reorder rows in `image.json`. Row N
+  is `vendor_ramdisk.N`.
 
 ## Signing
 
@@ -95,10 +97,13 @@ without the command-line tool and its dtc:
 bootimg = { git = "https://github.com/cyberphantom52/bootimg", default-features = false }
 ```
 
-`boot::Image` takes a boot or vendor_boot image apart into its header,
-components and AVB footer, and writes it back with changed components,
-regenerating the GKI signature and re-signing the footer. The footer's padding
-is seeked over rather than written, so in a new file it takes no space.
+`Image::parse` takes a boot, vendor_boot, vbmeta, DTBO or DTB image apart into
+its content (typed headers and components) and AVB footer. `Image::write`
+builds it back, regenerating a GKI signature and re-signing the footer with an
+`avb::Signer`: a given key, or the AOSP test key of each original key's size.
+The footer's padding is seeked over rather than written, so in a new file it
+takes no space. `ramdisk::Ramdisk` reads a ramdisk into a tree and builds it
+back.
 
 ## Testing
 

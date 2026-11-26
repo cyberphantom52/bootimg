@@ -1,12 +1,9 @@
 //! The AVB footer that locates vbmeta at the end of a partition image.
 
 use serde::{Deserialize, Serialize};
-use std::{
-    io::{Seek, SeekFrom, Write},
-    path::Path,
-};
+use std::io::{Seek, SeekFrom, Write};
 
-use super::{Descriptor, Signature, VbMeta, signing_key, update_hash};
+use super::{Descriptor, Signer, VbMeta, update_hash};
 use crate::{
     Error, Result,
     util::{align, be64, slice},
@@ -66,30 +63,28 @@ pub struct HashFooter {
 }
 
 impl HashFooter {
-    /// Splits `image` into the image the footer protects and the footer, with
-    /// whether its signature verifies. An image without a footer is all payload,
-    /// and unsigned.
-    pub fn split(image: &[u8]) -> Result<(&[u8], Option<Self>, Signature)> {
+    /// Splits `image` into the image the footer protects and the footer. An
+    /// image without a footer is all payload.
+    pub fn split(image: &[u8]) -> Result<(&[u8], Option<Self>)> {
         let Some(footer) = Footer::parse(image) else {
-            return Ok((image, None, Signature::Unsigned));
+            return Ok((image, None));
         };
-        let (vbmeta, signature) = VbMeta::parse(footer.vbmeta(image)?)?;
         let hash_footer = Self {
             partition_size: image.len() as u64,
-            vbmeta,
+            vbmeta: VbMeta::parse(footer.vbmeta(image)?)?,
         };
-        Ok((footer.payload(image)?, Some(hash_footer), signature))
+        Ok((footer.payload(image)?, Some(hash_footer)))
     }
 
     /// Hashes `payload`, which `out` holds from its start, into the footer's
-    /// hash descriptor, signs the vbmeta with `key` or the AOSP test key of the
-    /// original key's size, and writes it and the footer to `out`. Returns the
-    /// new hash descriptor, for a vbmeta image that chains to this partition.
+    /// hash descriptor, signs the vbmeta, and writes it and the footer to `out`.
+    /// Returns the new hash descriptor, for a vbmeta image that holds this
+    /// partition's hash.
     pub fn write(
         &mut self,
         out: &mut (impl Write + Seek),
         payload: &[u8],
-        key: Option<&Path>,
+        signer: &Signer,
     ) -> Result<Descriptor> {
         let descriptor = self
             .vbmeta
@@ -99,8 +94,7 @@ impl HashFooter {
             .ok_or(Error::NoHashDescriptor)?;
         update_hash(descriptor, payload)?;
         let descriptor = descriptor.clone();
-        let key = signing_key(self.vbmeta.algorithm, key)?;
-        let blob = self.vbmeta.encode(key.as_ref())?;
+        let blob = signer.sign(&mut self.vbmeta)?;
         write_footer(out, payload.len() as u64, &blob, self.partition_size)?;
         Ok(descriptor)
     }

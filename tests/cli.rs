@@ -99,16 +99,11 @@ fn rebuilding_reproduces_mkbootimg_avbtool_and_mkdtboimg_output() {
     for name in IMAGES {
         let tmp = tempfile::tempdir().unwrap();
         let ws = unpack(tmp.path(), &fixture(name));
-        let metadata = if name == "vbmeta.img" {
-            "avb.json"
-        } else {
-            "image.json"
-        };
-        let mut text = fs::read_to_string(ws.join(metadata)).unwrap();
+        let mut text = fs::read_to_string(ws.join("image.json")).unwrap();
         text.push('\n');
-        fs::write(ws.join(metadata), &text).unwrap();
+        fs::write(ws.join("image.json"), &text).unwrap();
         let output = tmp.path().join("out.img");
-        assert!(pack(&ws, &output, &[]).contains(&format!("Changed: {metadata}")));
+        assert!(pack(&ws, &output, &[]).contains("Changed: image.json"));
         if name == "dtbo.img" {
             // Deflate output differs between zlib implementations, so compare the
             // table and trees rather than the compressed entry's bytes.
@@ -249,7 +244,7 @@ fn vendor_ramdisks_keep_their_compression_and_table_rows() {
         fs::read(ws.join("vendor_ramdisk.1.img")).unwrap(),
         "the untouched ramdisk keeps its original bytes"
     );
-    let rows = &json(&check.join("image.json"))["header"]["ramdisks"];
+    let rows = &json(&check.join("image.json"))["ramdisks"];
     assert_eq!(rows[1]["name"], "dlkm");
     assert_eq!(rows[1]["ramdisk_type"], 3);
     assert_eq!(rows[1]["board_id"][0], 0x1234);
@@ -282,10 +277,7 @@ fn device_tree_sources_are_compiled_on_pack() {
             .contains("\"enabled\"")
     );
     let table = json(&check.join("image.json"));
-    assert_eq!(
-        table["table"]["entries"][2]["custom"][0], 1,
-        "zlib flag kept"
-    );
+    assert_eq!(table["entries"][2]["custom"][0], 1, "zlib flag kept");
 
     // Editing a source and the blob it came from is ambiguous.
     fs::write(check.join("dtbo.2.dts"), "/dts-v1/; / { };").unwrap();
@@ -325,18 +317,18 @@ fn vbmeta_follows_edited_partitions_and_can_disable_verification() {
     let new_footer = tmp.path().join("footer");
     run(&[p("unpack"), &output, p("-o"), &new_footer]);
     assert_eq!(
-        digest(&json(&check.join("avb.json"))),
+        digest(&json(&check.join("image.json"))),
         digest(&json(&new_footer.join("avb.json")))
     );
     assert_ne!(
-        digest(&json(&check.join("avb.json"))),
+        digest(&json(&check.join("image.json"))),
         digest(&json(&ws.join("avb.json")))
     );
 
     // Disabling verification, as in `avbtool make_vbmeta_image --flags 2`.
-    let mut avb = json(&check.join("avb.json"));
-    avb["vbmeta"]["flags"] = 2.into();
-    fs::write(check.join("avb.json"), avb.to_string()).unwrap();
+    let mut image = json(&check.join("image.json"));
+    image["vbmeta"]["flags"] = 2.into();
+    fs::write(check.join("image.json"), image.to_string()).unwrap();
     let disabled = tmp.path().join("disabled.img");
     pack(&check, &disabled, &[]);
     let info = run(&[p("info"), &disabled]);

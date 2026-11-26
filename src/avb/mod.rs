@@ -10,7 +10,7 @@ mod vbmeta;
 
 pub use descriptor::{Descriptor, hash, update_hash};
 pub use footer::{Footer, HashFooter, write_footer};
-pub use key::{Key, known_key, signing_key};
+pub use key::{Key, Signer, known_key};
 pub use vbmeta::{Signature, VbMeta};
 
 use crate::{Error, Result};
