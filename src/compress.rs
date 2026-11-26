@@ -97,17 +97,14 @@ impl Compression {
                     if size == 0 || size > input.len() {
                         break;
                     }
-                    let len = lz4::block::decompress_to_buffer(
-                        &input[..size],
-                        Some(LZ4_LEGACY_BLOCK as i32),
-                        &mut block,
-                    )?;
+                    let len = lz4_flex::block::decompress_into(&input[..size], &mut block)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                     out.extend_from_slice(&block[..len]);
                     input = &input[size..];
                 }
             }
             Self::Lz4Frame => {
-                lz4::Decoder::new(data)?.read_to_end(&mut out)?;
+                lz4_flex::frame::FrameDecoder::new(data).read_to_end(&mut out)?;
             }
             Self::Xz { .. } => {
                 liblzma::read::XzDecoder::new_multi_decoder(data).read_to_end(&mut out)?;
@@ -130,24 +127,31 @@ impl Compression {
                 encoder.finish()?
             }
             Self::Lz4Legacy => {
+                // Each block is compressed on its own, so they are compressed at once.
+                let blocks: Vec<Vec<u8>> = std::thread::scope(|scope| {
+                    let threads: Vec<_> = data
+                        .chunks(LZ4_LEGACY_BLOCK)
+                        .map(|chunk| {
+                            scope.spawn(move || lz4_flex::block::compress_hc_to_vec(chunk, 12))
+                        })
+                        .collect();
+                    threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+                });
                 let mut out = LZ4_LEGACY_MAGIC.to_vec();
-                for chunk in data.chunks(LZ4_LEGACY_BLOCK) {
-                    let block = lz4::block::compress(
-                        chunk,
-                        Some(lz4::block::CompressionMode::HIGHCOMPRESSION(12)),
-                        false,
-                    )?;
+                for block in blocks {
                     out.extend_from_slice(&(block.len() as u32).to_le_bytes());
                     out.extend_from_slice(&block);
                 }
                 out
             }
             Self::Lz4Frame => {
-                let mut encoder = lz4::EncoderBuilder::new().level(12).build(Vec::new())?;
+                let info = lz4_flex::frame::FrameInfo::new()
+                    .block_mode(lz4_flex::frame::BlockMode::Linked)
+                    .content_checksum(true);
+                let mut encoder =
+                    lz4_flex::frame::FrameEncoder::with_compression_level(info, Vec::new(), 12);
                 encoder.write_all(data)?;
-                let (out, result) = encoder.finish();
-                result?;
-                out
+                encoder.finish()?
             }
             Self::Xz { check } => {
                 let check = match check {
