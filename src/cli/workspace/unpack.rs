@@ -4,13 +4,13 @@ use super::{STATE_DIR, State, Workspace, dtbo_file, vendor_ramdisk_file};
 use crate::cli::{Error, IoAt, Result};
 use bootimg::{
     Content, Image,
-    avb::{self, Footer, Signature, VbMeta},
+    avb::{self, Locator, Signature, VbMeta},
 };
 
 pub fn unpack(input: &Path, dir: &Path, force: bool) -> Result<()> {
     let data = fs::read(input).at(input)?;
     let image = Image::parse(&data)?;
-    let vbmeta = match Footer::parse(&data) {
+    let vbmeta = match Locator::parse(&data) {
         Some(footer) => Some(footer.vbmeta(&data)?),
         None => data.starts_with(b"AVB0").then_some(&data[..]),
     };

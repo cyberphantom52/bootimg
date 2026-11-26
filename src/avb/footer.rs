@@ -1,9 +1,11 @@
-//! The AVB footer that locates vbmeta at the end of a partition image.
+//! The AVB footer: the vbmeta appended to a partition image, describing the image
+//! before it by a hash or a dm-verity hashtree, and the locator at the end of the
+//! partition that finds it.
 
 use serde::{Deserialize, Serialize};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
-use super::{Descriptor, Signer, VbMeta, update_hash};
+use super::{Algorithm, Descriptor, Signer, VbMeta, hashtree, update_hash};
 use crate::{
     Error, Result,
     util::{align, be64, slice},
@@ -12,14 +14,16 @@ use crate::{
 pub const FOOTER_SIZE: usize = 64;
 const BLOCK_SIZE: u64 = 4096;
 
+/// The last 64 bytes of a partition with an AVB footer: where its vbmeta is, and
+/// how much of the partition is the image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Footer {
+pub struct Locator {
     pub original_image_size: u64,
     pub vbmeta_offset: u64,
     pub vbmeta_size: u64,
 }
 
-impl Footer {
+impl Locator {
     pub fn parse(image: &[u8]) -> Option<Self> {
         let footer = image.get(image.len().checked_sub(FOOTER_SIZE)?..)?;
         (&footer[..4] == b"AVBf").then(|| Self {
@@ -54,103 +58,120 @@ impl Footer {
     }
 }
 
-/// What an AVB hash footer holds: the vbmeta signing the image, and the size of
-/// the partition the footer ends.
+/// What an AVB footer holds: the vbmeta describing the image, by a hash or a
+/// hashtree, and the size of the partition the footer ends, or 0 for one that
+/// ends right after it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct HashFooter {
+pub struct Footer {
     pub partition_size: u64,
     pub vbmeta: VbMeta,
 }
 
-impl HashFooter {
+impl Footer {
     /// Splits `image` into the image the footer protects and the footer. An
     /// image without a footer is all payload.
     pub fn split(image: &[u8]) -> Result<(&[u8], Option<Self>)> {
-        let Some(footer) = Footer::parse(image) else {
+        let Some(locator) = Locator::parse(image) else {
             return Ok((image, None));
         };
-        let hash_footer = Self {
+        let footer = Self {
             partition_size: image.len() as u64,
-            vbmeta: VbMeta::parse(footer.vbmeta(image)?)?,
+            vbmeta: VbMeta::parse(locator.vbmeta(image)?)?,
         };
-        Ok((footer.payload(image)?, Some(hash_footer)))
+        Ok((locator.payload(image)?, Some(footer)))
     }
 
-    /// Hashes `payload`, which `out` holds from its start, into the footer's
-    /// hash descriptor, signs the vbmeta, and writes it and the footer to `out`.
-    /// Returns the new hash descriptor, for a vbmeta image that holds this
-    /// partition's hash.
-    pub fn write(
+    /// A new footer for a dm-verity hashtree of partition `partition_name`, with
+    /// `salt`, unsigned and ending right after it, as `avbtool
+    /// add_hashtree_footer --do_not_generate_fec` makes one.
+    pub fn hashtree(partition_name: &str, salt: &[u8]) -> Self {
+        Self {
+            partition_size: 0,
+            vbmeta: VbMeta {
+                required_libavb_version_major: 1,
+                required_libavb_version_minor: 0,
+                algorithm: Algorithm::NONE,
+                rollback_index: 0,
+                flags: 0,
+                rollback_index_location: 0,
+                release_string: "avbtool 1.2.0".into(),
+                descriptors: vec![Descriptor::Hashtree {
+                    dm_verity_version: 1,
+                    image_size: 0,
+                    tree_offset: 0,
+                    tree_size: 0,
+                    data_block_size: 0,
+                    hash_block_size: 0,
+                    fec_num_roots: 0,
+                    fec_offset: 0,
+                    fec_size: 0,
+                    hash_algorithm: "sha256".into(),
+                    partition_name: partition_name.into(),
+                    salt: salt.to_vec(),
+                    root_digest: Vec::new(),
+                    flags: 0,
+                }],
+                public_key: Vec::new(),
+                public_key_metadata: Vec::new(),
+            },
+        }
+    }
+
+    /// Seals the `image_size` bytes at the start of `image`: describes them in
+    /// the vbmeta, by its hash or by a hashtree appended after them, signs it,
+    /// and writes it and the locator, as avbtool lays them out. The padding
+    /// between is only seeked over: in a new file it reads as zeros. Returns the
+    /// partition's size and the descriptor, for a vbmeta image that holds this
+    /// partition's.
+    pub fn seal(
         &mut self,
-        out: &mut (impl Write + Seek),
-        payload: &[u8],
+        image: &mut (impl Read + Write + Seek),
+        image_size: u64,
         signer: &Signer,
-    ) -> Result<Descriptor> {
+    ) -> Result<(u64, Descriptor)> {
         let descriptor = self
             .vbmeta
             .descriptors
             .iter_mut()
-            .find(|descriptor| matches!(descriptor, Descriptor::Hash { .. }))
-            .expect("a hash footer's vbmeta has a hash descriptor");
-        update_hash(descriptor, payload)?;
+            .find(|descriptor| {
+                matches!(
+                    descriptor,
+                    Descriptor::Hash { .. } | Descriptor::Hashtree { .. }
+                )
+            })
+            .expect("a footer's vbmeta describes its image");
+        let vbmeta_offset = match descriptor {
+            Descriptor::Hash { .. } => {
+                let mut payload = vec![0; image_size as usize];
+                image.seek(SeekFrom::Start(0))?;
+                image.read_exact(&mut payload)?;
+                update_hash(descriptor, &payload)?;
+                align(image_size, BLOCK_SIZE)
+            }
+            _ => image_size + hashtree::append(descriptor, image, image_size)?,
+        };
         let descriptor = descriptor.clone();
         let blob = signer.sign(&mut self.vbmeta)?;
-        write_footer(out, payload.len() as u64, &blob, self.partition_size)?;
-        Ok(descriptor)
-    }
-}
-
-/// Writes a vbmeta blob and footer after the `image_size` bytes of image at the
-/// start of `out`, ending it at `partition_size`, exactly as `avbtool
-/// add_hash_footer` lays it out. The padding between is only seeked over: in a
-/// new file it reads as zeros without being written.
-pub fn write_footer(
-    out: &mut (impl Write + Seek),
-    image_size: u64,
-    vbmeta: &[u8],
-    partition_size: u64,
-) -> Result<()> {
-    let footer = Footer {
-        original_image_size: image_size,
-        vbmeta_offset: align(image_size, BLOCK_SIZE),
-        vbmeta_size: vbmeta.len() as u64,
-    };
-    if footer.vbmeta_offset + align(footer.vbmeta_size, BLOCK_SIZE) + BLOCK_SIZE > partition_size {
-        return Err(Error::PartitionFull {
-            size: image_size,
-            partition_size,
-        });
-    }
-    out.seek(SeekFrom::Start(footer.vbmeta_offset))?;
-    out.write_all(vbmeta)?;
-    out.seek(SeekFrom::Start(partition_size - FOOTER_SIZE as u64))?;
-    out.write_all(&footer.encode())?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn footer_locates_the_appended_vbmeta() {
-        let mut image = Cursor::new(vec![1; 5000]);
-        write_footer(&mut image, 5000, b"AVB0 vbmeta", 16384).unwrap();
-        let image = image.into_inner();
-        assert_eq!(image.len(), 16384);
-        let footer = Footer::parse(&image).unwrap();
-        assert_eq!(
-            footer,
-            Footer {
-                original_image_size: 5000,
-                vbmeta_offset: 8192,
-                vbmeta_size: 11,
+        let needed = vbmeta_offset + align(blob.len() as u64, BLOCK_SIZE) + BLOCK_SIZE;
+        let partition_size = match self.partition_size {
+            0 => needed,
+            size if needed > size => {
+                return Err(Error::PartitionFull {
+                    size: image_size,
+                    partition_size: size,
+                });
             }
-        );
-        assert_eq!(footer.vbmeta(&image).unwrap(), b"AVB0 vbmeta");
-        assert!(image[5000..8192].iter().all(|&b| b == 0));
-        let mut full = Cursor::new(vec![1; 12289]);
-        assert!(write_footer(&mut full, 12289, b"AVB0", 16384).is_err());
+            size => size,
+        };
+        let locator = Locator {
+            original_image_size: image_size,
+            vbmeta_offset,
+            vbmeta_size: blob.len() as u64,
+        };
+        image.seek(SeekFrom::Start(vbmeta_offset))?;
+        image.write_all(&blob)?;
+        image.seek(SeekFrom::Start(partition_size - FOOTER_SIZE as u64))?;
+        image.write_all(&locator.encode())?;
+        Ok((partition_size, descriptor))
     }
 }

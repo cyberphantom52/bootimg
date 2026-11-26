@@ -1,54 +1,46 @@
-//! Updating a partition's hash in a separate vbmeta image.
+//! Updating a partition's descriptor in a separate vbmeta image.
 
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 use crate::cli::{Error, IoAt, Result};
-use bootimg::avb::{Descriptor, Signer, VbMeta};
+use bootimg::avb::{self, Descriptor, Signer, VbMeta};
 
-/// Replaces the hash descriptor for `descriptor`'s partition in the vbmeta
-/// image at `path`, re-signs it and writes `<name>.signed` next to `output`.
+/// Re-signs the vbmeta image at `path` for the partition `descriptor`
+/// describes, which is now signed with `key` (empty if unsigned): its
+/// descriptor, or its chain's key, is replaced. Writes `<name>.signed` next to
+/// `output`.
 pub(super) fn update(
     path: &Path,
     descriptor: &Descriptor,
+    key: &[u8],
     signer: &Signer,
     output: &Path,
 ) -> Result<()> {
     let data = fs::read(path).at(path)?;
-    let mut vbmeta = VbMeta::parse(&data).map_err(|source| Error::VbmetaImage {
+    let vbmeta = VbMeta::parse(&data).map_err(|source| Error::VbmetaImage {
         path: path.to_path_buf(),
         source,
     })?;
-    let Descriptor::Hash { partition_name, .. } = descriptor else {
-        unreachable!()
+    let (Descriptor::Hash { partition_name, .. } | Descriptor::Hashtree { partition_name, .. }) =
+        descriptor
+    else {
+        unreachable!("a footer describes its image by a hash or a hashtree")
     };
-    match vbmeta.hash_descriptor_mut(partition_name) {
-        Some(slot) => *slot = descriptor.clone(),
-        None => {
-            let chained = vbmeta.descriptors.iter().any(|d| {
-                matches!(d,
-                Descriptor::ChainPartition { partition_name: name, .. } if name == partition_name)
-            });
-            if chained {
-                say!(
-                    "{} chains to {partition_name}; it needs no update",
-                    path.display()
-                );
-            } else {
-                eprintln!(
-                    "warning: {} has no descriptor for {partition_name}",
-                    path.display()
-                );
-            }
-            return Ok(());
-        }
-    }
-    let mut image = signer.sign(&mut vbmeta)?;
-    if image.len() < data.len() {
-        image.resize(data.len(), 0);
-    }
     let name = path
         .file_name()
         .map_or("vbmeta.img".into(), |n| n.to_string_lossy().into_owned());
+    let stem = name.trim_end_matches(".img").to_owned();
+    let descriptors = BTreeMap::from([(partition_name.clone(), descriptor.clone())]);
+    let keys = match key {
+        [] => BTreeMap::new(),
+        key => BTreeMap::from([(partition_name.clone(), key.to_vec())]),
+    };
+    let (_, mut image) = avb::resign(vec![(stem, vbmeta)], &descriptors, keys, signer)?
+        .pop()
+        .expect("one image was re-signed");
+    if image.len() < data.len() {
+        image.resize(data.len(), 0);
+    }
     let destination = output.with_file_name(format!("{name}.signed"));
     fs::write(&destination, image).at(&destination)?;
     say!(

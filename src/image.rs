@@ -1,11 +1,11 @@
 //! A partition image of any format this crate reads, with its AVB hash footer.
 
 use serde::{Deserialize, Serialize};
-use std::io::{Seek, Write};
+use std::io::{Read, Seek, Write};
 
 use crate::{
     Error, Result,
-    avb::{Descriptor, HashFooter, Signer, VbMeta},
+    avb::{Descriptor, Footer, Signer, VbMeta},
     boot::{BootImage, VendorBoot},
     dtbo::Dtbo,
 };
@@ -13,7 +13,7 @@ use crate::{
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
     pub content: Content,
-    pub footer: Option<HashFooter>,
+    pub footer: Option<Footer>,
 }
 
 /// What an image holds, recognized by its magic bytes. Component data isn't
@@ -40,7 +40,7 @@ impl Image {
     /// Takes an image apart. Bytes after the last component of a boot or
     /// vendor_boot image, such as a vendor signature, are not kept.
     pub fn parse(data: &[u8]) -> Result<Self> {
-        let (payload, footer) = HashFooter::split(data)?;
+        let (payload, footer) = Footer::split(data)?;
         Ok(Self {
             content: Content::parse(payload)?,
             footer,
@@ -48,17 +48,17 @@ impl Image {
     }
 
     /// Builds the image into `out` from its start, followed by its footer
-    /// re-signed. Returns the footer's new hash descriptor.
+    /// re-signed. Returns the footer's new descriptor.
     pub fn write(
         &mut self,
-        out: &mut (impl Write + Seek),
+        out: &mut (impl Read + Write + Seek),
         signer: &Signer,
     ) -> Result<Option<Descriptor>> {
         let payload = self.content.build(signer)?;
         out.write_all(&payload)?;
         self.footer
             .as_mut()
-            .map(|footer| footer.write(out, &payload, signer))
+            .map(|footer| Ok(footer.seal(out, payload.len() as u64, signer)?.1))
             .transpose()
     }
 }

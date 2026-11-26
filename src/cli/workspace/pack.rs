@@ -8,7 +8,7 @@ use super::{Workspace, dtbo_file, vbmeta, vendor_ramdisk_file};
 use crate::cli::{Error, IoAt, Result};
 use bootimg::{
     Content,
-    avb::{Algorithm, Descriptor, HashFooter, Signer},
+    avb::{Algorithm, Descriptor, Footer, Signer},
 };
 
 pub struct PackOptions<'a> {
@@ -21,7 +21,7 @@ pub fn pack(dir: &Path, options: &PackOptions) -> Result<()> {
     let ws = Workspace::open(dir)?;
     let signer = Signer::load(options.key)?;
     let original = ws.original()?;
-    let footer: Option<HashFooter> = ws
+    let footer: Option<Footer> = ws
         .exists("avb.json")
         .then(|| ws.read_json("avb.json"))
         .transpose()?;
@@ -37,10 +37,14 @@ pub fn pack(dir: &Path, options: &PackOptions) -> Result<()> {
             output.display()
         );
         if let Some(path) = options.vbmeta {
+            let footer = footer.ok_or(Error::NoFooterForVbmeta)?;
             let descriptor = footer
-                .and_then(|footer| footer.vbmeta.descriptors.into_iter().find(is_hash))
+                .vbmeta
+                .descriptors
+                .iter()
+                .find(|descriptor| is_hash(descriptor))
                 .ok_or(Error::NoFooterForVbmeta)?;
-            vbmeta::update(path, &descriptor, &signer, &output)?;
+            vbmeta::update(path, descriptor, &footer.vbmeta.public_key, &signer, &output)?;
         }
         return Ok(());
     }
@@ -51,25 +55,32 @@ pub fn pack(dir: &Path, options: &PackOptions) -> Result<()> {
     let content = content(&ws)?;
     // Edits to the footer alone keep the original image it signs.
     let payload = if footer.is_some() && changed.iter().all(|name| name == "avb.json") {
-        HashFooter::split(&original)?.0.to_vec()
+        Footer::split(&original)?.0.to_vec()
     } else {
         content.build(&signer)?
     };
-    let mut file = fs::File::create(&output).at(&output)?;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&output)
+        .at(&output)?;
     file.write_all(&payload).at(&output)?;
     if let Content::Vbmeta { vbmeta, .. } = &content {
         report_signing(&signer, vbmeta.algorithm)?;
     }
-    let mut descriptor = None;
+    let mut sealed = None;
     if let Some(mut footer) = footer {
-        descriptor = Some(footer.write(&mut file, &payload, &signer)?);
+        let (_, descriptor) = footer.seal(&mut file, payload.len() as u64, &signer)?;
         report_signing(&signer, footer.vbmeta.algorithm)?;
+        sealed = Some((descriptor, footer.vbmeta.public_key));
     }
     say!("Wrote {}", output.display());
 
     if let Some(path) = options.vbmeta {
-        let descriptor = descriptor.ok_or(Error::NoFooterForVbmeta)?;
-        vbmeta::update(path, &descriptor, &signer, &output)?;
+        let (descriptor, key) = sealed.ok_or(Error::NoFooterForVbmeta)?;
+        vbmeta::update(path, &descriptor, &key, &signer, &output)?;
     }
     Ok(())
 }

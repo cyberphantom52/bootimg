@@ -1,15 +1,20 @@
 //! Android Verified Boot 2.0 metadata: vbmeta structs, descriptors and footers.
 //!
 //! Encoding follows avbtool so that re-signed images are byte-identical to what
-//! `avbtool add_hash_footer` / `make_vbmeta_image` produce for the same inputs.
+//! `avbtool add_hash_footer` / `add_hashtree_footer` / `make_vbmeta_image`
+//! produce for the same inputs.
 
+mod chain;
 mod descriptor;
 mod footer;
+mod hashtree;
 mod key;
 mod vbmeta;
 
-pub use descriptor::{Descriptor, hash, update_hash};
-pub use footer::{Footer, HashFooter, write_footer};
+pub use chain::resign;
+pub use descriptor::{Descriptor, hash};
+pub(crate) use descriptor::update_hash;
+pub use footer::{Footer, Locator};
 pub use key::{Key, Signer, known_key};
 pub use vbmeta::{Signature, VbMeta};
 

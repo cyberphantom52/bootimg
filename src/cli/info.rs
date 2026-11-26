@@ -4,7 +4,7 @@ use std::{fs, path::Path};
 
 use bootimg::{
     Content, Image,
-    avb::{self, Descriptor, Footer, Signature, VbMeta},
+    avb::{self, Descriptor, Locator, Signature, VbMeta},
     compress::Compression,
     dtb,
 };
@@ -76,7 +76,7 @@ pub fn show(path: &Path) -> Result<()> {
         }
     }
 
-    if let Some(footer) = Footer::parse(&data) {
+    if let Some(footer) = Locator::parse(&data) {
         let payload = footer.payload(&data)?;
         say!(
             "AVB footer: partition size {}, image size {}",

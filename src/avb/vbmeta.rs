@@ -195,13 +195,6 @@ impl VbMeta {
         auth.resize(auth_size as usize, 0);
         Ok([header, auth, aux].concat())
     }
-
-    pub fn hash_descriptor_mut(&mut self, partition: &str) -> Option<&mut Descriptor> {
-        self.descriptors.iter_mut().find(|d| {
-            matches!(d, Descriptor::Hash { partition_name, .. } | Descriptor::Hashtree { partition_name, .. }
-                if partition_name == partition)
-        })
-    }
 }
 
 #[cfg(test)]
