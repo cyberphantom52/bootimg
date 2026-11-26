@@ -144,5 +144,17 @@ pub fn unpack(bytes: &[u8], root: &Path) -> Result<Metadata> {
 }
 
 pub fn pack(root: &Path, metadata: &Metadata) -> Result<Vec<u8>> {
-    Ok(rebuild::rebuild(root, metadata)?.build()?)
+    let ramdisk = rebuild::rebuild(root, metadata)?;
+    Ok(ramdisk.build(level(ramdisk.compression))?)
+}
+
+/// The tool packs as small as each format goes: gzip and LZ4 HC at their
+/// highest levels, xz and lzma at their default preset.
+fn level(compression: Compression) -> u32 {
+    match compression {
+        Compression::None => 0,
+        Compression::Gzip => 9,
+        Compression::Lz4Legacy | Compression::Lz4Frame => 12,
+        Compression::Xz { .. } | Compression::Lzma => 6,
+    }
 }

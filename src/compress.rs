@@ -1,4 +1,5 @@
-//! Ramdisk compression formats, detected by magic and re-encoded with the same settings.
+//! Ramdisk compression formats, detected by magic and re-encoded in the same format,
+//! at a level the caller picks.
 
 use liblzma::stream::{Check, LzmaOptions, Stream};
 use serde::{Deserialize, Serialize};
@@ -59,8 +60,12 @@ impl Compression {
             .map_err(|source| Error::Compression(self.name(), source))
     }
 
-    pub fn compress(self, data: &[u8]) -> Result<Vec<u8>> {
-        self.encode(data)
+    /// `data` compressed in this format at `level`, on the codec's own scale:
+    /// gzip 0-9, LZ4 HC 1-12, xz and lzma presets 0-9; uncompressed ignores it.
+    /// A stream does not record the level it was made at, so the caller picks
+    /// one.
+    pub fn compress(self, data: &[u8], level: u32) -> Result<Vec<u8>> {
+        self.encode(data, level)
             .map_err(|source| Error::Compression(self.name(), source))
     }
 
@@ -117,12 +122,12 @@ impl Compression {
         Ok(out)
     }
 
-    fn encode(self, data: &[u8]) -> io::Result<Vec<u8>> {
+    fn encode(self, data: &[u8], level: u32) -> io::Result<Vec<u8>> {
         Ok(match self {
             Self::None => data.to_vec(),
             Self::Gzip => {
                 let mut encoder =
-                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level));
                 encoder.write_all(data)?;
                 encoder.finish()?
             }
@@ -132,10 +137,15 @@ impl Compression {
                     let threads: Vec<_> = data
                         .chunks(LZ4_LEGACY_BLOCK)
                         .map(|chunk| {
-                            scope.spawn(move || lz4_flex::block::compress_hc_to_vec(chunk, 12))
+                            scope.spawn(move || {
+                                lz4_flex::block::compress_hc_to_vec(chunk, level as u8)
+                            })
                         })
                         .collect();
-                    threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+                    threads
+                        .into_iter()
+                        .map(|thread| thread.join().unwrap())
+                        .collect()
                 });
                 let mut out = LZ4_LEGACY_MAGIC.to_vec();
                 for block in blocks {
@@ -148,8 +158,11 @@ impl Compression {
                 let info = lz4_flex::frame::FrameInfo::new()
                     .block_mode(lz4_flex::frame::BlockMode::Linked)
                     .content_checksum(true);
-                let mut encoder =
-                    lz4_flex::frame::FrameEncoder::with_compression_level(info, Vec::new(), 12);
+                let mut encoder = lz4_flex::frame::FrameEncoder::with_compression_level(
+                    info,
+                    Vec::new(),
+                    level as u8,
+                );
                 encoder.write_all(data)?;
                 encoder.finish()?
             }
@@ -160,11 +173,11 @@ impl Compression {
                     XzCheck::Crc64 => Check::Crc64,
                     XzCheck::Sha256 => Check::Sha256,
                 };
-                let stream = Stream::new_easy_encoder(6, check)?;
+                let stream = Stream::new_easy_encoder(level, check)?;
                 encode_stream(stream, data)?
             }
             Self::Lzma => encode_stream(
-                Stream::new_lzma_encoder(&LzmaOptions::new_preset(6)?)?,
+                Stream::new_lzma_encoder(&LzmaOptions::new_preset(level)?)?,
                 data,
             )?,
         })
@@ -209,7 +222,7 @@ mod tests {
             },
             Compression::Lzma,
         ] {
-            let packed = compression.compress(&cpio).unwrap();
+            let packed = compression.compress(&cpio, 6).unwrap();
             assert_eq!(Compression::detect(&packed), Some(compression));
             assert_eq!(
                 compression.decompress(&packed).unwrap(),
@@ -222,8 +235,8 @@ mod tests {
     #[test]
     fn concatenated_streams_decode_like_the_kernel() {
         for compression in [Compression::Gzip, Compression::Lz4Legacy] {
-            let mut packed = compression.compress(b"first ").unwrap();
-            packed.extend(compression.compress(b"second").unwrap());
+            let mut packed = compression.compress(b"first ", 6).unwrap();
+            packed.extend(compression.compress(b"second", 6).unwrap());
             packed.extend([0; 16]);
             assert_eq!(compression.decompress(&packed).unwrap(), b"first second");
         }

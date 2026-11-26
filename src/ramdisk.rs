@@ -128,9 +128,11 @@ impl Ramdisk {
         })
     }
 
-    /// The compressed archive.
-    pub fn build(&self) -> Result<Vec<u8>> {
-        self.compression.compress(&cpio::write(&self.archive()))
+    /// The archive, compressed in its format at `level`, as
+    /// [`Compression::compress`] takes it.
+    pub fn build(&self, level: u32) -> Result<Vec<u8>> {
+        self.compression
+            .compress(&cpio::write(&self.archive()), level)
     }
 
     /// The archive's entries, in path order, inode numbers counting from
@@ -219,7 +221,7 @@ mod tests {
                 ..entry("dev/console", 6, 0o020600, 1, b"")
             },
         ]);
-        let ramdisk = Ramdisk::parse(&Compression::Gzip.compress(&archive).unwrap()).unwrap();
+        let ramdisk = Ramdisk::parse(&Compression::Gzip.compress(&archive, 6).unwrap()).unwrap();
         let kinds: Vec<_> = ramdisk
             .entries
             .iter()
@@ -244,7 +246,7 @@ mod tests {
         );
 
         // Built back, the data goes on the first name and both share an inode.
-        let rebuilt = Ramdisk::parse(&ramdisk.build().unwrap()).unwrap();
+        let rebuilt = Ramdisk::parse(&ramdisk.build(6).unwrap()).unwrap();
         assert_eq!(rebuilt, ramdisk);
         let entries = ramdisk.archive();
         assert_eq!(
