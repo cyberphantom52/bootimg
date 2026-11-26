@@ -1,5 +1,6 @@
 //! Android boot image formats: boot and vendor_boot images, AVB metadata,
-//! ramdisk compression and cpio archives, DTB bundles and DTBO tables.
+//! ramdisk compression, cpio archives and the trees they hold, DTB bundles and
+//! DTBO tables.
 //!
 //! Everything works on bytes in memory. Building reproduces what the AOSP
 //! tools (mkbootimg, avbtool, mkdtboimg) write for the same inputs, so an
@@ -16,6 +17,7 @@ pub mod cpio;
 pub mod dtb;
 pub mod dtbo;
 mod error;
+pub mod ramdisk;
 mod util;
 
 pub use error::{Error, Result};
