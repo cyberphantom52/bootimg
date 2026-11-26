@@ -1,14 +1,17 @@
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
 };
 
-use super::{EntryMeta, Metadata, host_mode, host_path, is_special};
+use super::{EntryMeta, Metadata, host_mode, is_special};
 use crate::cli::{Error, IoAt, Result};
-use bootimg::cpio::{Entry, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
+use bootimg::{
+    cpio::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
+    ramdisk::{Kind, Node, Ramdisk},
+};
 
 /// Every path under `root`, parents before children, in sorted order.
 fn walk(root: &Path) -> Result<Vec<(String, fs::Metadata)>> {
@@ -71,92 +74,81 @@ fn contents(root: &Path, path: &str, kind: u32) -> Result<Vec<u8>> {
     })
 }
 
-/// Rebuilds the archive entries from the tree at `root` and its metadata.
-///
-/// Recorded entries keep their order and metadata; new paths follow in
-/// sorted order. A recorded entry whose host permissions differ from those
-/// it was extracted with takes the host's (it was chmod'ed).
-pub fn rebuild(root: &Path, metadata: &Metadata) -> Result<Vec<Entry>> {
-    let walked = walk(root)?;
-    let host: HashMap<&str, &fs::Metadata> = walked.iter().map(|(p, m)| (p.as_str(), m)).collect();
-    let mut order: Vec<(String, Option<&EntryMeta>)> = Vec::new();
-    let mut emitted = HashSet::new();
+/// Reads the tree at `root` back into a ramdisk, with the metadata recorded
+/// for each path. A recorded entry whose host permissions differ from those it
+/// was extracted with takes the host's (it was chmod'ed). Names of one host
+/// file become hardlinks to the first of them.
+pub fn rebuild(root: &Path, metadata: &Metadata) -> Result<Ramdisk> {
+    let recorded: HashMap<&str, &EntryMeta> = metadata
+        .entries
+        .iter()
+        .map(|meta| (meta.path.as_str(), meta))
+        .collect();
+    let mut entries = BTreeMap::new();
+    // The root and special files have no host file.
     for meta in &metadata.entries {
-        let path = host_path(&meta.path)?.unwrap_or_default();
-        if (path.is_empty() || is_special(meta.mode) || host.contains_key(path.as_str()))
-            && emitted.insert(path.clone())
-        {
-            order.push((path, Some(meta)));
-        }
-    }
-    for (path, _) in &walked {
-        if emitted.insert(path.clone()) {
-            order.push((path.clone(), None));
+        if meta.path.is_empty() {
+            entries.insert(meta.path.clone(), meta.node(Kind::Directory));
+        } else if is_special(meta.mode) {
+            let [major, minor] = meta.rdev.unwrap_or_default();
+            let kind = Kind::Special {
+                kind: meta.mode & S_IFMT,
+                rdev: (major, minor),
+            };
+            entries.insert(meta.path.clone(), meta.node(kind));
         }
     }
 
-    let mut entries = Vec::with_capacity(order.len());
-    for (index, (path, meta)) in order.into_iter().enumerate() {
-        let host = host.get(path.as_str());
-        let (mode, uid, gid, mtime, rdev, name) = match (meta, host) {
-            // The archive root and device nodes have no host file.
-            (Some(meta), None) => (
-                meta.mode,
-                meta.uid,
-                meta.gid,
-                meta.mtime,
-                meta.rdev,
-                meta.path.clone(),
-            ),
-            (Some(meta), Some(host)) => {
-                let kind = host_type(&root.join(&path), host)?;
-                let host_permissions = host.permissions().mode() & 0o777;
-                let mode = if kind != meta.mode & S_IFMT {
-                    kind | host_permissions
-                } else if host_permissions == host_mode(meta.mode) & 0o777 {
-                    meta.mode
-                } else {
-                    kind | host_permissions
-                };
-                (
-                    mode,
-                    meta.uid,
-                    meta.gid,
-                    meta.mtime,
-                    None,
-                    meta.path.clone(),
-                )
-            }
-            (None, Some(host)) => {
-                let kind = host_type(&root.join(&path), host)?;
-                let executable = host.permissions().mode() & 0o111 != 0;
-                let permissions = if kind == S_IFLNK {
-                    0o777
-                } else if kind == S_IFDIR || executable {
-                    0o755
-                } else {
-                    0o644
-                };
-                (kind | permissions, 0, 0, 0, None, path.clone())
-            }
-            (None, None) => unreachable!(),
+    let mut files: HashMap<(u64, u64), String> = HashMap::new();
+    for (path, host) in walk(root)? {
+        let full = root.join(&path);
+        let kind = match host_type(&full, &host)? {
+            S_IFDIR => Kind::Directory,
+            S_IFLNK => Kind::Symlink(contents(root, &path, S_IFLNK)?),
+            _ if host.nlink() > 1 => match files.get(&(host.dev(), host.ino())) {
+                Some(file) => Kind::Hardlink(file.clone()),
+                None => {
+                    files.insert((host.dev(), host.ino()), path.clone());
+                    Kind::File(contents(root, &path, S_IFREG)?)
+                }
+            },
+            _ => Kind::File(contents(root, &path, S_IFREG)?),
         };
-        let [rdev_major, rdev_minor] = rdev.unwrap_or_default();
-        entries.push(Entry {
-            name,
-            ino: 300000 + index as u32,
-            mode,
-            uid,
-            gid,
-            nlink: 1,
-            mtime,
-            rdev_major,
-            rdev_minor,
-            data: contents(root, &path, mode & S_IFMT)?,
-            ..Default::default()
-        });
+        let permissions = host.permissions().mode() & 0o777;
+        // A host symlink's permissions are always 0777, and can't be changed.
+        let unchanged = |meta: &EntryMeta| {
+            matches!(kind, Kind::Symlink(_)) || permissions == host_mode(meta.mode) & 0o777
+        };
+        let node = match recorded.get(path.as_str()) {
+            Some(meta) if meta.mode & S_IFMT == kind.type_bits() && unchanged(meta) => {
+                meta.node(kind)
+            }
+            Some(meta) => Node {
+                mode: permissions,
+                ..meta.node(kind)
+            },
+            None => {
+                let mode = match kind {
+                    Kind::Symlink(_) => 0o777,
+                    Kind::Directory => 0o755,
+                    _ if permissions & 0o111 != 0 => 0o755,
+                    _ => 0o644,
+                };
+                Node {
+                    kind,
+                    mode,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                }
+            }
+        };
+        entries.insert(path, node);
     }
-    Ok(entries)
+    Ok(Ramdisk {
+        compression: metadata.compression,
+        entries,
+    })
 }
 
 /// A digest of names, types, permissions and contents, for detecting edits.
@@ -175,8 +167,11 @@ pub fn tree_digest(root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::ramdisk::extract::extract;
-    use bootimg::compress::Compression;
+    use crate::cli::ramdisk::{EntryMeta, extract::extract};
+    use bootimg::{
+        compress::Compression,
+        cpio::{self, Entry},
+    };
 
     #[test]
     fn rebuilding_keeps_recorded_metadata_and_picks_up_edits() {
@@ -188,7 +183,12 @@ mod tests {
             data: data.to_vec(),
             ..Default::default()
         };
-        let original = vec![
+        let link = |name: &str, data: &[u8]| Entry {
+            ino: 9,
+            nlink: 2,
+            ..entry(name, S_IFREG | 0o755, 0, data)
+        };
+        let original = Ramdisk::parse(&cpio::write(&[
             entry("system", S_IFDIR | 0o755, 0, b""),
             entry("system/bin", S_IFDIR | 0o751, 2000, b""),
             entry("init", S_IFREG | 0o4750, 0, b"init"),
@@ -198,22 +198,24 @@ mod tests {
                 rdev_minor: 1,
                 ..entry("dev/console", 0o020600, 0, b"")
             },
+            link("system/bin/toybox", b"toybox"),
+            link("system/bin/ls", b""),
             entry("old", S_IFREG | 0o644, 0, b"gone"),
-        ];
+        ]))
+        .unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
+        extract(&original, &root).unwrap();
         let metadata = Metadata {
             compression: Compression::None,
-            entries: extract(original.clone(), &root).unwrap(),
+            entries: original
+                .entries
+                .iter()
+                .map(|(path, node)| EntryMeta::of(path, node))
+                .collect(),
         };
         let before = tree_digest(&root).unwrap();
-
-        let unchanged = rebuild(&root, &metadata).unwrap();
-        let strip = |e: &Entry| (e.name.clone(), e.mode, e.uid, e.rdev_major, e.data.clone());
-        assert_eq!(
-            unchanged.iter().map(strip).collect::<Vec<_>>(),
-            original.iter().map(strip).collect::<Vec<_>>()
-        );
+        assert_eq!(rebuild(&root, &metadata).unwrap(), original);
 
         fs::remove_file(root.join("old")).unwrap();
         fs::write(root.join("system/bin/tool"), "#!/bin/sh\n").unwrap();
@@ -225,21 +227,16 @@ mod tests {
         fs::set_permissions(root.join("system"), fs::Permissions::from_mode(0o750)).unwrap();
         assert_ne!(tree_digest(&root).unwrap(), before);
 
-        let edited = rebuild(&root, &metadata).unwrap();
-        let names: Vec<_> = edited.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "system",
-                "system/bin",
-                "init",
-                "dev",
-                "dev/console",
-                "system/bin/tool"
-            ]
-        );
-        assert_eq!(edited[0].mode, S_IFDIR | 0o750, "chmod is picked up");
-        assert_eq!(edited[2].mode, S_IFREG | 0o4750, "setuid survives");
-        assert_eq!((edited[5].mode, edited[5].uid), (S_IFREG | 0o755, 0));
+        let edited = rebuild(&root, &metadata).unwrap().entries;
+        assert!(!edited.contains_key("old"));
+        assert_eq!(edited["system"].mode, 0o750, "chmod is picked up");
+        assert_eq!(edited["init"].mode, 0o4750, "setuid survives");
+        assert_eq!(edited["system/bin"].uid, 2000);
+        let tool = &edited["system/bin/tool"];
+        assert_eq!((tool.mode, tool.uid), (0o755, 0));
+        assert!(matches!(
+            edited["dev/console"].kind,
+            Kind::Special { rdev: (5, 1), .. }
+        ));
     }
 }

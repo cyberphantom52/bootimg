@@ -4,6 +4,7 @@
 //! unprivileged host tree, so they are kept in a JSON file next to it.
 //! Entries present there keep their metadata on rebuild; new files get root
 //! ownership and 0644/0755 modes, unless an entry for them is added to the JSON.
+//! Hardlinks are hardlinks on the host too.
 
 mod extract;
 mod rebuild;
@@ -15,10 +16,11 @@ use std::path::Path;
 
 use bootimg::{
     compress::Compression,
-    cpio::{self, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
+    cpio::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG},
+    ramdisk::{Kind, Node, Ramdisk},
 };
 
-use crate::cli::{Error, Result};
+use crate::cli::Result;
 
 #[derive(Serialize, Deserialize)]
 pub struct Metadata {
@@ -82,19 +84,6 @@ impl Metadata {
     }
 }
 
-/// The host-relative path for an archive name, or None for the archive root.
-fn host_path(name: &str) -> Result<Option<String>> {
-    let mut parts = Vec::new();
-    for part in name.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => return Err(Error::EscapingPath(name.to_string())),
-            part => parts.push(part),
-        }
-    }
-    Ok((!parts.is_empty()).then(|| parts.join("/")))
-}
-
 /// Device nodes, FIFOs and sockets, which are kept only in the metadata.
 fn is_special(mode: u32) -> bool {
     !matches!(mode & S_IFMT, S_IFDIR | S_IFREG | S_IFLNK)
@@ -110,17 +99,50 @@ fn host_mode(mode: u32) -> u32 {
     (mode & 0o777) | owner
 }
 
+impl EntryMeta {
+    fn of(path: &str, node: &Node) -> Self {
+        let mode = node.kind.type_bits() | node.mode;
+        Self {
+            path: path.to_string(),
+            mode,
+            uid: node.uid,
+            gid: node.gid,
+            mtime: node.mtime,
+            rdev: match node.kind {
+                Kind::Special { rdev, .. } if matches!(mode & S_IFMT, 0o020000 | 0o060000) => {
+                    Some([rdev.0, rdev.1])
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// A node of `kind` with this entry's metadata.
+    fn node(&self, kind: Kind) -> Node {
+        Node {
+            kind,
+            mode: self.mode & 0o7777,
+            uid: self.uid,
+            gid: self.gid,
+            mtime: self.mtime,
+        }
+    }
+}
+
 /// Unpacks a ramdisk: `bytes` must be cpio (optionally compressed).
 pub fn unpack(bytes: &[u8], root: &Path) -> Result<Metadata> {
-    let (compression, raw) = bootimg::compress::detect_and_decompress(bytes)?;
-    let entries = cpio::parse(&raw)?;
+    let ramdisk = Ramdisk::parse(bytes)?;
+    extract::extract(&ramdisk, root)?;
     Ok(Metadata {
-        compression,
-        entries: extract::extract(entries, root)?,
+        compression: ramdisk.compression,
+        entries: ramdisk
+            .entries
+            .iter()
+            .map(|(path, node)| EntryMeta::of(path, node))
+            .collect(),
     })
 }
 
 pub fn pack(root: &Path, metadata: &Metadata) -> Result<Vec<u8>> {
-    let archive = cpio::write(&rebuild::rebuild(root, metadata)?);
-    Ok(metadata.compression.compress(&archive)?)
+    Ok(rebuild::rebuild(root, metadata)?.build()?)
 }

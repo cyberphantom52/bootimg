@@ -42,8 +42,6 @@ pub enum Error {
     Deleted(String),
     #[error("{0} is missing")]
     Missing(String),
-    #[error("archive path {0:?} escapes the ramdisk root")]
-    EscapingPath(String),
     #[error("{0} has a non-UTF-8 name")]
     NonUtf8Path(PathBuf),
     #[error("{0} is not a file, directory or symlink, which is all a ramdisk tree may hold")]

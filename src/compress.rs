@@ -184,16 +184,6 @@ fn encode_stream(stream: Stream, data: &[u8]) -> io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-/// Decompresses `data` if it is in a known format.
-pub fn detect_and_decompress(data: &[u8]) -> Result<(Compression, Vec<u8>)> {
-    let Some(compression) = Compression::detect(data) else {
-        return Err(Error::Format(
-            "a gzip, lz4, xz, lzma or uncompressed cpio ramdisk",
-        ));
-    };
-    Ok((compression, compression.decompress(data)?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
